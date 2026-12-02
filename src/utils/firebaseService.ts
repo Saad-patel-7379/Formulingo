@@ -34,10 +34,13 @@ import type {
 } from '../types/formula';
 import {
   chunkFormulasForSnapshot,
+  chunkRelationalDatasetJson,
   formatNonPiiCreatorLabel,
+  reassembleRelationalDatasetJson,
   reassembleSnapshotFormulas,
 } from './cloudSyncHelpers';
 import { sanitizeFormulaRecord } from './storageAdapter';
+import type { RelationalChapterPackage } from './v120Schema';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -284,6 +287,28 @@ export function toFirestoreFormulaPayload(rec: FormulaRecord, uid: string, isCre
         .map((d) => String(d || '').slice(0, 500))
         .slice(0, 4),
     };
+  }
+  // Optional v1.2.0 relational linkage fields (never alter legacy records)
+  if (clean.schemaVersion) {
+    payload.schemaVersion = String(clean.schemaVersion).trim().slice(0, 32);
+  }
+  if (clean.chapterId) {
+    payload.chapterId = String(clean.chapterId).trim().slice(0, 64);
+  }
+  if (clean.topicId) {
+    payload.topicId = String(clean.topicId).trim().slice(0, 64);
+  }
+  if (clean.conceptId) {
+    payload.conceptId = String(clean.conceptId).trim().slice(0, 64);
+  }
+  if (clean.formulaFamilyId) {
+    payload.formulaFamilyId = String(clean.formulaFamilyId).trim().slice(0, 64);
+  }
+  if (clean.relationalPackageId) {
+    payload.relationalPackageId = String(clean.relationalPackageId).trim().slice(0, 64);
+  }
+  if (typeof clean.isActive === 'boolean') {
+    payload.isActive = clean.isActive;
   }
   return payload;
 }
@@ -883,6 +908,258 @@ export async function syncUserFormulaProgressToCloud(
     });
   } catch {
     // Non-blocking sync when user is practicing
+  }
+}
+
+/**
+ * Hydrates per-user FSRS progress records from Firestore (`/users/{uid}/progress`).
+ * Fixes the cloud progress read gap so returning users recover their FSRS state across devices/reloads.
+ */
+export async function fetchUserFormulaProgressFromCloud(
+  explicitUid?: string
+): Promise<Record<string, MasteryRecord>> {
+  const user = auth.currentUser;
+  const uid = explicitUid || user?.uid;
+  if (!uid || !user || !user.emailVerified || user.uid !== uid) return {};
+
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'users', uid, 'progress'), where('userId', '==', uid), limit(2000))
+    );
+    const out: Record<string, MasteryRecord> = {};
+    snap.forEach((docSnap) => {
+      const data = docSnap.data();
+      const formulaId = String(data.formulaId || docSnap.id);
+      out[formulaId] = {
+        formulaId,
+        attempts: Number(data.attempts || 0),
+        correctCount: Number(data.correctCount || 0),
+        incorrectCount: Number(data.incorrectCount || 0),
+        avgResponseTimeMs: Number(data.avgResponseTimeMs || 0),
+        lastResponseTimeMs: Number(data.lastResponseTimeMs || 0),
+        lastSuccessfulRecall:
+          typeof data.lastSuccessfulRecall === 'number' ? data.lastSuccessfulRecall : null,
+        recentPerformance: Array.isArray(data.recentPerformance) ? data.recentPerformance : [],
+        recognitionMastery: Number(data.recognitionMastery || 0),
+        recallMastery: Number(data.recallMastery || 0),
+        masteryEstimate: Number(data.masteryEstimate || 0),
+        fsrsStability: Number(data.fsrsStability || 0),
+        fsrsDifficulty: Number(data.fsrsDifficulty || 5),
+        nextReviewDate: typeof data.nextReviewDate === 'number' ? data.nextReviewDate : null,
+        mistakeHistory: (data.mistakeHistory || {}) as MasteryRecord['mistakeHistory'],
+        confusedWithIds: (data.confusedWithIds || {}) as Record<string, number>,
+      };
+    });
+    return out;
+  } catch (error) {
+    console.warn('Could not hydrate user FSRS progress from Firestore:', error);
+    return {};
+  }
+}
+
+// =========================================================================
+// STAGED v1.2.0 RELATIONAL CHAPTER PACKAGE PUBLISHING (Recoverable)
+// =========================================================================
+
+/**
+ * Publishes a validated v1.2.0 RelationalChapterPackage + projected FormulaRecords
+ * using a two-phase staged protocol:
+ *  1. Write `/chapter_packages/{chapterId}` with `publishState: 'staging'`
+ *  2. Write chunked relational dataset documents under `/chapter_packages/{chapterId}/chunks`
+ *  3. Batch-upsert projected FormulaRecords into `/formulas` (preserving stable IDs)
+ *  4. Flip `/chapter_packages/{chapterId}` to `publishState: 'published'`
+ *  5. Record `/import_batches/{batchId}` and `/audit_logs/{logId}`
+ *
+ * Partially failed imports remain in `'staging'` (hidden from students) and are
+ * recoverable via the pre-import database snapshot.
+ */
+export async function publishRelationalChapterPackageToCloud(
+  pkg: RelationalChapterPackage,
+  formulasToWrite: FormulaRecord[],
+  meta: {
+    batchId: string;
+    addedCount: number;
+    updatedCount: number;
+    unchangedCount: number;
+    conflictCount: number;
+  }
+): Promise<{ stagedOnly: boolean; published: boolean }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Administrator sign-in required to publish relational chapters.');
+
+  const safeChapterId = pkg.chapterId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 64);
+  const pkgRef = doc(db, 'chapter_packages', safeChapterId);
+  const chunks = chunkRelationalDatasetJson(pkg.dataset, 300000);
+  if (chunks.length === 0) {
+    throw new Error('Relational chapter package dataset is empty.');
+  }
+
+  let existingCreatedAt: unknown = null;
+  let existingChunkCount = 0;
+  try {
+    const existingSnap = await getDoc(pkgRef);
+    if (existingSnap.exists()) {
+      existingCreatedAt = existingSnap.data()?.createdAt || null;
+      existingChunkCount = Number(existingSnap.data()?.chunkCount || 0);
+    }
+  } catch {
+    existingCreatedAt = null;
+  }
+
+  const basePkgPayload = {
+    chapterId: safeChapterId,
+    schemaVersion: String(pkg.schemaVersion || '1.2.0').slice(0, 32),
+    contentVersion: String(pkg.contentVersion || '1.0.0').slice(0, 64),
+    subject: String(pkg.subject || 'Mathematics').slice(0, 80),
+    chapterName: String(pkg.chapterName || safeChapterId).slice(0, 160),
+    sourceHandbook: String(pkg.sourceHandbook || pkg.sourceFilename || 'Workbook').slice(0, 240),
+    sourceFilename: String(pkg.sourceFilename || 'workbook.xlsx').slice(0, 240),
+    extractionDate: String(pkg.extractionDate || '').slice(0, 32),
+    validationStatus: String(pkg.validationStatus || 'passed').slice(0, 32),
+    idempotencyKey: String(pkg.idempotencyKey || `${safeChapterId}-${Date.now()}`).slice(0, 200),
+    chunkCount: chunks.length,
+    entityCounts: pkg.entityCounts,
+    publishedFormulaIds: (pkg.publishedFormulaIds || []).slice(0, 2000),
+    updatedByUid: user.uid.slice(0, 128),
+    createdAt: existingCreatedAt || serverTimestamp(),
+  };
+
+  // Phase 1: Stage parent metadata
+  await setDoc(pkgRef, {
+    ...basePkgPayload,
+    publishState: 'staging',
+    updatedAt: serverTimestamp(),
+  });
+
+  // Fetch the persisted createdAt timestamp so Phase 4 update satisfies `incoming().createdAt == existing().createdAt`
+  const stagedSnap = await getDoc(pkgRef);
+  const committedCreatedAt = stagedSnap.data()?.createdAt || existingCreatedAt;
+
+  // Phase 2: Write chunked relational tables
+  for (let i = 0; i < chunks.length; i += 20) {
+    const batch = writeBatch(db);
+    chunks.slice(i, i + 20).forEach((ch) => {
+      const chunkId = `chunk-${String(ch.chunkIndex).padStart(4, '0')}`;
+      batch.set(doc(db, 'chapter_packages', safeChapterId, 'chunks', chunkId), {
+        id: chunkId,
+        chapterId: safeChapterId,
+        chunkIndex: ch.chunkIndex,
+        payloadPart: ch.payloadPart,
+        createdByUid: user.uid.slice(0, 128),
+        createdAt: serverTimestamp(),
+      });
+    });
+    await batch.commit();
+  }
+
+  // Delete any stale trailing chunks from a previous larger version
+  if (existingChunkCount > chunks.length) {
+    const deleteBatch = writeBatch(db);
+    for (let idx = chunks.length; idx < existingChunkCount; idx++) {
+      const oldChunkId = `chunk-${String(idx).padStart(4, '0')}`;
+      deleteBatch.delete(doc(db, 'chapter_packages', safeChapterId, 'chunks', oldChunkId));
+    }
+    await deleteBatch.commit().catch(() => {
+      // Non-fatal cleanup
+    });
+  }
+
+  // Phase 3: Batch-upsert projected canonical formulas (preserving stable IDs)
+  if (formulasToWrite.length > 0) {
+    await batchWriteFormulasToCanonicalDb(
+      formulasToWrite,
+      `Published v${pkg.schemaVersion} relational chapter ${pkg.chapterName} (${safeChapterId})`,
+      'import_v120'
+    );
+  }
+
+  // Record idempotent import batch metadata
+  await setDoc(doc(db, 'import_batches', meta.batchId), {
+    id: meta.batchId,
+    idempotencyKey: pkg.idempotencyKey.slice(0, 200),
+    filename: pkg.sourceFilename.slice(0, 240),
+    mode: 'v1.2.0_relational',
+    addedCount: meta.addedCount,
+    updatedCount: meta.updatedCount,
+    skippedCount: meta.unchangedCount + meta.conflictCount,
+    createdByUid: user.uid.slice(0, 128),
+    createdAt: serverTimestamp(),
+  });
+
+  // Phase 4: Promote chapter package from staging -> published
+  await setDoc(pkgRef, {
+    ...basePkgPayload,
+    createdAt: committedCreatedAt || serverTimestamp(),
+    publishState: 'published',
+    updatedAt: serverTimestamp(),
+  });
+
+  // Phase 5: Record audit log
+  await recordAdminAuditLog({
+    action: 'import',
+    targetType: 'batch',
+    targetId: safeChapterId,
+    summary: `Published v${pkg.schemaVersion} relational chapter ${pkg.chapterName} (${safeChapterId}, v${pkg.contentVersion}): +${meta.addedCount} new, ${meta.updatedCount} updated, ${meta.unchangedCount} unchanged, ${meta.conflictCount} conflicts.`,
+    previousValue: null,
+    updatedValue: {
+      chapterId: safeChapterId,
+      schemaVersion: pkg.schemaVersion,
+      contentVersion: pkg.contentVersion,
+      entityCounts: pkg.entityCounts,
+    },
+    batchId: meta.batchId,
+  });
+
+  return { stagedOnly: false, published: true };
+}
+
+/**
+ * Fetches published v1.2.0 relational chapter packages from Firestore.
+ */
+export async function fetchPublishedRelationalPackagesFromCloud(): Promise<RelationalChapterPackage[]> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'chapter_packages'),
+        where('publishState', '==', 'published'),
+        limit(100)
+      )
+    );
+    const packages: RelationalChapterPackage[] = [];
+    for (const d of snap.docs) {
+      const data = d.data();
+      try {
+        const chunksSnap = await getDocs(
+          query(collection(db, 'chapter_packages', d.id, 'chunks'), limit(100))
+        );
+        const chunks = chunksSnap.docs.map((c) => c.data() as { chunkIndex?: number; payloadPart?: string });
+        const dataset = reassembleRelationalDatasetJson(chunks);
+        if (!dataset) continue;
+        packages.push({
+          chapterId: String(data.chapterId || d.id),
+          schemaVersion: String(data.schemaVersion || '1.2.0'),
+          contentVersion: String(data.contentVersion || '1.0.0'),
+          subject: String(data.subject || 'Mathematics'),
+          chapterName: String(data.chapterName || d.id),
+          sourceHandbook: String(data.sourceHandbook || ''),
+          sourceFilename: String(data.sourceFilename || ''),
+          extractionDate: String(data.extractionDate || ''),
+          validationStatus: String(data.validationStatus || 'passed'),
+          publishState: 'published',
+          idempotencyKey: String(data.idempotencyKey || ''),
+          entityCounts: data.entityCounts,
+          publishedFormulaIds: Array.isArray(data.publishedFormulaIds) ? data.publishedFormulaIds : [],
+          updatedByUid: data.updatedByUid,
+          updatedAtMs: data.updatedAt?.toMillis ? data.updatedAt.toMillis() : Date.now(),
+          dataset,
+        });
+      } catch {
+        // Skip unreadable package
+      }
+    }
+    return packages;
+  } catch {
+    return [];
   }
 }
 

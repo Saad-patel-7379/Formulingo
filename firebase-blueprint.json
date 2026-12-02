@@ -32,6 +32,13 @@
         "rawExtractSnippet": { "type": "string", "maxLength": 2500 },
         "version": { "type": "integer" },
         "updatedBy": { "type": "string", "maxLength": 128 },
+        "schemaVersion": { "type": "string", "maxLength": 32 },
+        "chapterId": { "type": "string", "maxLength": 64 },
+        "topicId": { "type": "string", "maxLength": 64 },
+        "conceptId": { "type": "string", "maxLength": 64 },
+        "formulaFamilyId": { "type": "string", "maxLength": 64 },
+        "relationalPackageId": { "type": "string", "maxLength": 64 },
+        "isActive": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -170,6 +177,45 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "role", "createdAt"]
+    },
+    "ChapterPackage": {
+      "title": "ChapterPackage",
+      "description": "Staged and published v1.2.0 relational chapter package metadata linking Topics, Concepts, FormulaFamilies, Components, Constraints, Variables, Relationships, Keywords, and DistractorRules.",
+      "type": "object",
+      "properties": {
+        "chapterId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "schemaVersion": { "type": "string", "maxLength": 32 },
+        "contentVersion": { "type": "string", "maxLength": 64 },
+        "subject": { "type": "string", "maxLength": 80 },
+        "chapterName": { "type": "string", "maxLength": 160 },
+        "sourceHandbook": { "type": "string", "maxLength": 240 },
+        "sourceFilename": { "type": "string", "maxLength": 240 },
+        "extractionDate": { "type": "string", "maxLength": 32 },
+        "validationStatus": { "type": "string", "maxLength": 32 },
+        "publishState": { "type": "string", "enum": ["staging", "published"], "maxLength": 16 },
+        "idempotencyKey": { "type": "string", "maxLength": 200 },
+        "chunkCount": { "type": "integer" },
+        "entityCounts": { "type": "object" },
+        "publishedFormulaIds": { "type": "array", "items": { "type": "string", "maxLength": 128 } },
+        "updatedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["chapterId", "schemaVersion", "contentVersion", "subject", "chapterName", "sourceHandbook", "sourceFilename", "extractionDate", "validationStatus", "publishState", "idempotencyKey", "chunkCount", "entityCounts", "publishedFormulaIds", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "ChapterPackageChunk": {
+      "title": "ChapterPackageChunk",
+      "description": "Chunked serialized JSON part of a v1.2.0 relational chapter package dataset.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chapterId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chunkIndex": { "type": "integer" },
+        "payloadPart": { "type": "string", "maxLength": 400000 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "chapterId", "chunkIndex", "payloadPart", "createdByUid", "createdAt"]
     }
   },
   "firestore": {
@@ -208,6 +254,14 @@
     "/admins/{adminUid}": {
       "schema": { "$ref": "#/entities/AdminMember" },
       "description": "Admin authorization registry."
+    },
+    "/chapter_packages/{chapterId}": {
+      "schema": { "$ref": "#/entities/ChapterPackage" },
+      "description": "Staged and published v1.2.0 relational chapter packages; only published packages are publicly readable."
+    },
+    "/chapter_packages/{chapterId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/ChapterPackageChunk" },
+      "description": "Chunked relational dataset payloads belonging to a chapter package."
     }
   }
 }

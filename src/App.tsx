@@ -74,11 +74,14 @@ import {
   deleteFormulaFromCanonicalDb,
   downloadDriveFileAsArrayBuffer,
   fetchAuditLogsAndSnapshots,
+  fetchPublishedRelationalPackagesFromCloud,
+  fetchUserFormulaProgressFromCloud,
   googleSignIn,
   initAuth,
   listDriveFormulaFiles,
   loadSnapshotFormulas,
   logout,
+  publishRelationalChapterPackageToCloud,
   replaceCanonicalFormulasInCloud,
   saveBackupToGoogleDrive,
   saveFormulaToCanonicalDb,
@@ -92,7 +95,10 @@ import {
   computeAiSuggestionsDiff,
   computeUniversalImportDiff,
   mergeCloudFormulasWithBaseCatalog,
+  mergeCloudProgressIntoFormulas,
 } from './utils/cloudSyncHelpers';
+import { computeV120CommitPlan } from './utils/v120WorkbookImporter';
+import type { RelationalChapterPackage, V120ParsedWorkbook } from './utils/v120Schema';
 import {
   ACTIVE_RECALL_MODES,
   RECOGNITION_MODES,
@@ -318,6 +324,10 @@ export function App() {
   const [savedMappings, setSavedMappings] = useState<SavedImportMappingPreset[]>(
     () => storage.loadSync<SavedImportMappingPreset[]>('saved_import_mappings', []) || []
   );
+  const [relationalPackages, setRelationalPackages] = useState<RelationalChapterPackage[]>(
+    () => storage.loadSync<RelationalChapterPackage[]>('relational_chapter_packages', []) || []
+  );
+  const cloudProgressRef = useRef<Record<string, NonNullable<FormulaRecord['mastery']>>>({});
 
   // Auth, Firestore, Developer Studio & Google Drive State
   const [userEmail, setUserEmail] = useState<string | null>(null);
@@ -372,18 +382,45 @@ export function App() {
       setUserEmail(user?.email || null);
       setIsAdmin(adminFlag);
       setHasDriveToken(Boolean(token));
+
+      // Hydrate per-user FSRS progress from Firestore on verified sign-in
+      if (user && user.emailVerified) {
+        fetchUserFormulaProgressFromCloud(user.uid)
+          .then((cloudProgress) => {
+            if (Object.keys(cloudProgress).length === 0) return;
+            cloudProgressRef.current = { ...cloudProgressRef.current, ...cloudProgress };
+            setFormulas((prev) => mergeCloudProgressIntoFormulas(prev, cloudProgress));
+          })
+          .catch(() => {
+            // Non-blocking progress hydration
+          });
+      }
     });
+
+    fetchPublishedRelationalPackagesFromCloud()
+      .then((cloudPkgs) => {
+        if (cloudPkgs.length === 0) return;
+        setRelationalPackages((prev) => {
+          const byId = new Map(prev.map((p) => [p.chapterId, p]));
+          cloudPkgs.forEach((p) => byId.set(p.chapterId, p));
+          const merged = Array.from(byId.values());
+          storage.saveSync('relational_chapter_packages', merged);
+          return merged;
+        });
+      })
+      .catch(() => {});
 
     const unsubFormulas = subscribeCanonicalFormulas((cloudFormulas, removedIds) => {
       if (cloudFormulas.length === 0 && removedIds.length === 0) return;
-      setFormulas((prev) =>
-        mergeCloudFormulasWithBaseCatalog(
+      setFormulas((prev) => {
+        const mergedCatalog = mergeCloudFormulasWithBaseCatalog(
           BASE_CATALOG_FORMULAS,
           prev,
           cloudFormulas,
           removedIds
-        )
-      );
+        );
+        return mergeCloudProgressIntoFormulas(mergedCatalog, cloudProgressRef.current);
+      });
     });
 
     const unsubSnapshots = subscribeDatabaseSnapshots((cloudSnapshots) => {
@@ -1371,6 +1408,106 @@ export function App() {
     [formulas, completedBatchKeys, isAdmin, appendLocalAuditLog, showToast]
   );
 
+  // Formulingo v1.2.0 Relational Workbook Commit Handler (Staged, Recoverable, FSRS-Safe)
+  const handleCommitV120RelationalImport = useCallback(
+    async (parsed: V120ParsedWorkbook) => {
+      if (!parsed.validation.canPublishToProduction) {
+        showToast(
+          `Blocked: workbook status is ${parsed.validation.status}. Fix blocking errors or replace sample_only rows first.`,
+          '🚫'
+        );
+        return;
+      }
+
+      const plan = computeV120CommitPlan(
+        parsed,
+        formulas,
+        relationalPackages,
+        Date.now(),
+        userEmail || undefined
+      );
+
+      if (completedBatchKeys.has(plan.chapterPackage.idempotencyKey)) {
+        showToast('This exact v1.2.0 chapter package was already published (Idempotent guard).', '🛡️');
+        return;
+      }
+
+      // Apply locally first while preserving all existing chapters & FSRS mastery
+      setFormulas(plan.nextFormulas);
+      setRelationalPackages((prev) => {
+        const filtered = prev.filter((p) => p.chapterId !== plan.chapterPackage.chapterId);
+        const next = [plan.chapterPackage, ...filtered];
+        storage.saveSync('relational_chapter_packages', next);
+        return next;
+      });
+
+      setCompletedBatchKeys((prev) => {
+        const next = new Set(prev);
+        next.add(plan.chapterPackage.idempotencyKey);
+        storage.saveSync('completed_batch_keys', Array.from(next));
+        return next;
+      });
+
+      appendLocalAuditLog(
+        'import',
+        plan.chapterPackage.chapterId,
+        `v${plan.chapterPackage.schemaVersion} Relational Import (${plan.chapterPackage.chapterName}): +${plan.addedCount} new, ${plan.updatedCount} updated, ${plan.unchangedCount} unchanged, ${plan.conflictCount} conflicts`,
+        { filename: parsed.filename, chapterId: plan.chapterPackage.chapterId },
+        {
+          addedCount: plan.addedCount,
+          updatedCount: plan.updatedCount,
+          unchangedCount: plan.unchangedCount,
+          conflictCount: plan.conflictCount,
+          entityCounts: plan.chapterPackage.entityCounts,
+        }
+      );
+
+      let cloudPublished = false;
+      let cloudErrMsg = '';
+      if (isAdmin) {
+        try {
+          // Pre-import recoverable snapshot before staged cloud publish
+          await createDatabaseSnapshot(
+            formulas,
+            `Pre-v1.2.0 Import: ${plan.chapterPackage.chapterName} (${plan.chapterPackage.chapterId})`,
+            'pre_v120_import'
+          ).catch(() => {});
+
+          await publishRelationalChapterPackageToCloud(
+            plan.chapterPackage,
+            plan.formulasToWriteCloud,
+            {
+              batchId: `v120-${Date.now()}`,
+              addedCount: plan.addedCount,
+              updatedCount: plan.updatedCount,
+              unchangedCount: plan.unchangedCount,
+              conflictCount: plan.conflictCount,
+            }
+          );
+          cloudPublished = true;
+        } catch (err) {
+          cloudErrMsg = extractCloudErrorMessage(err);
+          console.error('Staged v1.2.0 cloud publish failed:', err);
+        }
+      }
+
+      if (cloudErrMsg) {
+        showToast(
+          `Saved v1.2.0 chapter "${plan.chapterPackage.chapterName}" locally, but staged cloud publish failed: ${cloudErrMsg}`,
+          '⚠️'
+        );
+      } else {
+        showToast(
+          `Published v${plan.chapterPackage.schemaVersion} "${plan.chapterPackage.chapterName}": +${plan.addedCount} new, ${plan.updatedCount} updated, ${plan.unchangedCount} unchanged${
+            cloudPublished ? ' • Staged & published to Cloud Firestore!' : ' (saved locally).'
+          }`,
+          cloudPublished ? '☁️' : '✅'
+        );
+      }
+    },
+    [formulas, relationalPackages, completedBatchKeys, isAdmin, userEmail, appendLocalAuditLog, showToast]
+  );
+
   // Expose legacy & v3 API on window.FormulingoApp for automated tests
   useEffect(() => {
     (window as any).FormulingoApp = {
@@ -2057,6 +2194,8 @@ export function App() {
               });
             }}
             onCommitUniversalImport={handleCommitUniversalImport}
+            relationalPackages={relationalPackages}
+            onCommitV120RelationalImport={handleCommitV120RelationalImport}
             onSaveMappingPreset={(name, format, mapping, defaults) => {
               const newPreset: SavedImportMappingPreset = {
                 id: `preset-${Date.now()}`,

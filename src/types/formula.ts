@@ -110,6 +110,14 @@ export interface FormulaRecord {
   createdAt?: unknown;
   updatedAt?: unknown;
   mastery?: MasteryRecord;
+  // Optional v1.2.0 relational linkage metadata (non-breaking, backward compatible)
+  schemaVersion?: string;
+  chapterId?: string;
+  topicId?: string;
+  conceptId?: string;
+  formulaFamilyId?: string;
+  relationalPackageId?: string;
+  isActive?: boolean;
 }
 
 export interface OptionObject {

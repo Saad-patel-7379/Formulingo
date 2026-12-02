@@ -40,7 +40,9 @@ service cloud.firestore {
         'isShortcut', 'bookPage', 'pdfPage', 'confidence', 'verificationStatus',
         'flagReason', 'sourceFile', 'rawExtractSnippet', 'fillBlank',
         'spotError', 'transformation', 'distractors', 'version',
-        'updatedBy', 'createdAt', 'updatedAt'
+        'updatedBy', 'createdAt', 'updatedAt',
+        'schemaVersion', 'chapterId', 'topicId', 'conceptId',
+        'formulaFamilyId', 'relationalPackageId', 'isActive'
       ])
       && data.id is string && data.id == formulaId && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
       && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 80
@@ -75,6 +77,13 @@ service cloud.firestore {
       && (!('distractors' in data) || (data.distractors is list && data.distractors.size() <= 6 && (data.distractors.size() == 0 || (data.distractors[0] is string && data.distractors[0].size() <= 1500))))
       && data.version is int && data.version >= 1
       && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128
+      && (!('schemaVersion' in data) || (data.schemaVersion is string && data.schemaVersion.size() <= 32))
+      && (!('chapterId' in data) || (data.chapterId is string && data.chapterId.size() <= 64))
+      && (!('topicId' in data) || (data.topicId is string && data.topicId.size() <= 64))
+      && (!('conceptId' in data) || (data.conceptId is string && data.conceptId.size() <= 64))
+      && (!('formulaFamilyId' in data) || (data.formulaFamilyId is string && data.formulaFamilyId.size() <= 64))
+      && (!('relationalPackageId' in data) || (data.relationalPackageId is string && data.relationalPackageId.size() <= 64))
+      && (!('isActive' in data) || data.isActive is bool)
       && data.createdAt is timestamp
       && data.updatedAt is timestamp && data.updatedAt == request.time;
     }
@@ -235,6 +244,51 @@ service cloud.firestore {
       && data.createdAt is timestamp && data.createdAt == request.time;
     }
 
+    function isValidChapterPackage(data, chapterId) {
+      return data.keys().hasAll([
+        'chapterId', 'schemaVersion', 'contentVersion', 'subject', 'chapterName',
+        'sourceHandbook', 'sourceFilename', 'extractionDate', 'validationStatus',
+        'publishState', 'idempotencyKey', 'chunkCount', 'entityCounts',
+        'publishedFormulaIds', 'updatedByUid', 'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'chapterId', 'schemaVersion', 'contentVersion', 'subject', 'chapterName',
+        'sourceHandbook', 'sourceFilename', 'extractionDate', 'validationStatus',
+        'publishState', 'idempotencyKey', 'chunkCount', 'entityCounts',
+        'publishedFormulaIds', 'updatedByUid', 'createdAt', 'updatedAt'
+      ])
+      && data.chapterId is string && data.chapterId == chapterId && data.chapterId.size() >= 1 && data.chapterId.size() <= 64 && data.chapterId.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.schemaVersion is string && data.schemaVersion.size() >= 1 && data.schemaVersion.size() <= 32
+      && data.contentVersion is string && data.contentVersion.size() >= 1 && data.contentVersion.size() <= 64
+      && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 80
+      && data.chapterName is string && data.chapterName.size() >= 1 && data.chapterName.size() <= 160
+      && data.sourceHandbook is string && data.sourceHandbook.size() >= 1 && data.sourceHandbook.size() <= 240
+      && data.sourceFilename is string && data.sourceFilename.size() >= 1 && data.sourceFilename.size() <= 240
+      && data.extractionDate is string && data.extractionDate.size() <= 32
+      && data.validationStatus is string && data.validationStatus.size() >= 1 && data.validationStatus.size() <= 32
+      && data.publishState is string && data.publishState in ['staging', 'published']
+      && data.idempotencyKey is string && data.idempotencyKey.size() >= 1 && data.idempotencyKey.size() <= 200
+      && data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 100
+      && data.entityCounts is map && data.entityCounts.size() <= 20
+      && data.publishedFormulaIds is list && data.publishedFormulaIds.size() <= 2000 && (data.publishedFormulaIds.size() == 0 || (data.publishedFormulaIds[0] is string && data.publishedFormulaIds[0].size() <= 128))
+      && data.updatedByUid is string && data.updatedByUid == request.auth.uid && data.updatedByUid.size() <= 128
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidChapterPackageChunk(data, chapterId, chunkId) {
+      return data.keys().hasAll([
+        'id', 'chapterId', 'chunkIndex', 'payloadPart', 'createdByUid', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'id', 'chapterId', 'chunkIndex', 'payloadPart', 'createdByUid', 'createdAt'
+      ])
+      && data.id is string && data.id == chunkId && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.chapterId is string && data.chapterId == chapterId && data.chapterId.size() >= 1 && data.chapterId.size() <= 64 && data.chapterId.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex <= 100
+      && data.payloadPart is string && data.payloadPart.size() >= 1 && data.payloadPart.size() <= 400000
+      && data.createdByUid is string && data.createdByUid == request.auth.uid && data.createdByUid.size() <= 128
+      && data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
     // 4. Collection Rules
     match /formulas/{formulaId} {
       // Publicly readable canonical formula collection
@@ -310,6 +364,23 @@ service cloud.firestore {
       allow create: if isSignedIn() && isValidId(adminUid) && isValidAdminMember(incoming(), adminUid) && isAdmin();
       allow update: if isSignedIn() && isValidId(adminUid) && isValidAdminMember(incoming(), adminUid) && incoming().uid == existing().uid && isAdmin();
       allow delete: if isSignedIn() && isValidId(adminUid) && isAdmin();
+    }
+
+    match /chapter_packages/{chapterId} {
+      // Only published relational chapter packages are publicly readable; staging packages are admin-only
+      allow get: if isValidId(chapterId) && (resource.data.publishState == 'published' || isAdmin());
+      allow list: if request.query.limit <= 100 && (resource.data.publishState == 'published' || isAdmin());
+      allow create: if isSignedIn() && isValidId(chapterId) && isValidChapterPackage(incoming(), chapterId) && incoming().createdAt == request.time && isAdmin();
+      allow update: if isSignedIn() && isValidId(chapterId) && isValidChapterPackage(incoming(), chapterId) && incoming().createdAt == existing().createdAt && isAdmin();
+      allow delete: if isSignedIn() && isValidId(chapterId) && isAdmin();
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(chapterId) && isValidId(chunkId) && (get(/databases/$(database)/documents/chapter_packages/$(chapterId)).data.publishState == 'published' || isAdmin());
+        allow list: if isValidId(chapterId) && request.query.limit <= 100 && (get(/databases/$(database)/documents/chapter_packages/$(chapterId)).data.publishState == 'published' || isAdmin());
+        allow create: if isSignedIn() && isValidId(chapterId) && isValidId(chunkId) && isValidChapterPackageChunk(incoming(), chapterId, chunkId) && isAdmin() && (exists(/databases/$(database)/documents/chapter_packages/$(chapterId)) || existsAfter(/databases/$(database)/documents/chapter_packages/$(chapterId)));
+        allow update: if isSignedIn() && isValidId(chapterId) && isValidId(chunkId) && isValidChapterPackageChunk(incoming(), chapterId, chunkId) && isAdmin() && exists(/databases/$(database)/documents/chapter_packages/$(chapterId));
+        allow delete: if isSignedIn() && isValidId(chapterId) && isValidId(chunkId) && isAdmin();
+      }
     }
   }
 }

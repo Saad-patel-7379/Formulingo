@@ -2,9 +2,11 @@ import type {
   AiDatabaseSuggestion,
   ExcelPreviewRow,
   FormulaRecord,
+  MasteryRecord,
 } from '../types/formula';
 import { createDefaultMasteryRecord } from './fsrsEngine';
 import { sanitizeFormulaRecord } from './storageAdapter';
+import type { V120WorkbookDataset } from './v120Schema';
 
 export interface SnapshotChunkPayload {
   chunkIndex: number;
@@ -388,3 +390,94 @@ export function mergeCloudFormulasWithBaseCatalog(
     (a, b) => a.chapterNum - b.chapterNum || a.id.localeCompare(b.id)
   );
 }
+
+/**
+ * Non-regressively merges Firestore per-user FSRS progress onto the active formula list.
+ * Preserves whichever record has more attempts (or newer review activity), while merging
+ * `mistakeHistory` and `confusedWithIds` so no student progress is ever lost on sign-in or reload.
+ */
+export function mergeCloudProgressIntoFormulas(
+  formulas: FormulaRecord[],
+  cloudProgressByFormulaId: Record<string, MasteryRecord>
+): FormulaRecord[] {
+  if (!cloudProgressByFormulaId || Object.keys(cloudProgressByFormulaId).length === 0) {
+    return formulas;
+  }
+
+  return formulas.map((f) => {
+    const cloud = cloudProgressByFormulaId[f.id];
+    if (!cloud) return f;
+
+    const local = f.mastery || createDefaultMasteryRecord(f.id);
+    const cloudAttempts = Number(cloud.attempts || 0);
+    const localAttempts = Number(local.attempts || 0);
+    const cloudLastTs = Number(cloud.lastSuccessfulRecall || 0);
+    const localLastTs = Number(local.lastSuccessfulRecall || 0);
+
+    const preferCloud =
+      cloudAttempts > localAttempts ||
+      (cloudAttempts === localAttempts && cloudLastTs > localLastTs);
+
+    const primary = preferCloud ? cloud : local;
+    const secondary = preferCloud ? local : cloud;
+
+    const mergedMistakes = {
+      ...createDefaultMasteryRecord(f.id).mistakeHistory,
+      ...(secondary.mistakeHistory || {}),
+      ...(primary.mistakeHistory || {}),
+    };
+    const mergedConfused: Record<string, number> = {
+      ...(secondary.confusedWithIds || {}),
+    };
+    for (const [cid, count] of Object.entries(primary.confusedWithIds || {})) {
+      mergedConfused[cid] = Math.max(Number(mergedConfused[cid] || 0), Number(count || 0));
+    }
+
+    return {
+      ...f,
+      mastery: {
+        ...createDefaultMasteryRecord(f.id),
+        ...primary,
+        formulaId: f.id,
+        mistakeHistory: mergedMistakes,
+        confusedWithIds: mergedConfused,
+      },
+    };
+  });
+}
+
+/**
+ * Splits a v1.2.0 relational dataset into bounded string chunks (<= 320 KB each)
+ * so large chapters never hit Firestore's 1 MiB document size limit.
+ */
+export function chunkRelationalDatasetJson(
+  dataset: V120WorkbookDataset,
+  maxCharsPerChunk = 300000
+): Array<{ chunkIndex: number; payloadPart: string }> {
+  const safeMax = Math.max(1024, Math.min(380000, maxCharsPerChunk));
+  const serialized = JSON.stringify(stripUndefinedDeep(dataset));
+  const chunks: Array<{ chunkIndex: number; payloadPart: string }> = [];
+  for (let offset = 0; offset < serialized.length; offset += safeMax) {
+    chunks.push({
+      chunkIndex: chunks.length,
+      payloadPart: serialized.slice(offset, offset + safeMax),
+    });
+  }
+  return chunks;
+}
+
+/**
+ * Reassembles a v1.2.0 relational dataset from ordered Firestore chunk documents.
+ */
+export function reassembleRelationalDatasetJson(
+  chunks: Array<{ chunkIndex?: number; payloadPart?: string }>
+): V120WorkbookDataset | null {
+  if (!Array.isArray(chunks) || chunks.length === 0) return null;
+  const sorted = [...chunks].sort(
+    (a, b) => Number(a.chunkIndex ?? 0) - Number(b.chunkIndex ?? 0)
+  );
+  const fullJson = sorted.map((c) => String(c.payloadPart || '')).join('');
+  if (!fullJson) return null;
+  return JSON.parse(fullJson) as V120WorkbookDataset;
+}
+

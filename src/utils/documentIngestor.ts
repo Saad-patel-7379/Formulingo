@@ -1,3 +1,4 @@
+import * as XLSX from 'xlsx';
 import { EMBEDDED_XLSX_TEMPLATE_B64 } from '../data/initialFormulas';
 import type {
   ExcelPreviewRow,
@@ -234,19 +235,28 @@ export async function extractMatrixFromSpreadsheet(
     return parseCsvMatrix(text);
   }
   let matrix: string[][] = [];
-  if (typeof window !== 'undefined' && window.XLSX) {
-    try {
-      const wb = window.XLSX.read(arrayBuffer, { type: 'array' });
-      const sheetName =
-        wb.SheetNames.find((n) => n.toLowerCase().includes('formula')) || wb.SheetNames[0];
-      const ws = wb.Sheets[sheetName];
-      const raw = window.XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
-      matrix = raw.map((r) => (Array.isArray(r) ? r.map((c) => String(c ?? '').trim()) : []));
-    } catch {
+  try {
+    const wb = XLSX.read(new Uint8Array(arrayBuffer), { type: 'array' });
+    const sheetName =
+      wb.SheetNames.find((n) => n.toLowerCase().includes('formula')) || wb.SheetNames[0];
+    const ws = wb.Sheets[sheetName];
+    const raw = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
+    matrix = raw.map((r) => (Array.isArray(r) ? r.map((c) => String(c ?? '').trim()) : []));
+  } catch {
+    if (typeof window !== 'undefined' && window.XLSX) {
+      try {
+        const wb = window.XLSX.read(arrayBuffer, { type: 'array' });
+        const sheetName =
+          wb.SheetNames.find((n) => n.toLowerCase().includes('formula')) || wb.SheetNames[0];
+        const ws = wb.Sheets[sheetName];
+        const raw = window.XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+        matrix = raw.map((r) => (Array.isArray(r) ? r.map((c) => String(c ?? '').trim()) : []));
+      } catch {
+        matrix = await parseXlsxZipOffline(arrayBuffer);
+      }
+    } else {
       matrix = await parseXlsxZipOffline(arrayBuffer);
     }
-  } else {
-    matrix = await parseXlsxZipOffline(arrayBuffer);
   }
   return matrix;
 }
