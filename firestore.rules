@@ -1,0 +1,315 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function incoming() {
+      return request.resource.data;
+    }
+    function existing() {
+      return resource.data;
+    }
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+    function isBootstrappedAdmin() {
+      return isSignedIn() && request.auth.token.email in ['psaad2009@gmail.com', 'psaad005@gmail.com'];
+    }
+    function isAdmin() {
+      return isBootstrappedAdmin() || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidFormula(data, formulaId) {
+      return data.keys().hasAll([
+        'id', 'subject', 'unitGroup', 'chapterNum', 'chapter', 'topic',
+        'name', 'latex', 'lhs', 'rhs', 'conditions', 'isShortcut',
+        'bookPage', 'pdfPage', 'confidence', 'verificationStatus',
+        'sourceFile', 'version', 'updatedBy', 'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'id', 'subject', 'branch', 'unitGroup', 'chapterNum', 'chapter', 'topic',
+        'family', 'name', 'latex', 'lhs', 'rhs', 'variables', 'conditions',
+        'units', 'mnemonic', 'explanation', 'equivalentForms', 'tags',
+        'isShortcut', 'bookPage', 'pdfPage', 'confidence', 'verificationStatus',
+        'flagReason', 'sourceFile', 'rawExtractSnippet', 'fillBlank',
+        'spotError', 'transformation', 'distractors', 'version',
+        'updatedBy', 'createdAt', 'updatedAt'
+      ])
+      && data.id is string && data.id == formulaId && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 80
+      && (!('branch' in data) || (data.branch is string && data.branch.size() <= 80))
+      && data.unitGroup is string && data.unitGroup.size() >= 1 && data.unitGroup.size() <= 80
+      && data.chapterNum is int && data.chapterNum >= 1 && data.chapterNum <= 200
+      && data.chapter is string && data.chapter.size() >= 1 && data.chapter.size() <= 160
+      && data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 160
+      && (!('family' in data) || (data.family is string && data.family.size() <= 160))
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 240
+      && data.latex is string && data.latex.size() >= 1 && data.latex.size() <= 2000
+      && data.lhs is string && data.lhs.size() >= 0 && data.lhs.size() <= 1000
+      && data.rhs is string && data.rhs.size() >= 1 && data.rhs.size() <= 1500
+      && (!('variables' in data) || (data.variables is string && data.variables.size() <= 1500))
+      && data.conditions is string && data.conditions.size() >= 1 && data.conditions.size() <= 2000
+      && (!('units' in data) || (data.units is string && data.units.size() <= 300))
+      && (!('mnemonic' in data) || (data.mnemonic is string && data.mnemonic.size() <= 1000))
+      && (!('explanation' in data) || (data.explanation is string && data.explanation.size() <= 2000))
+      && (!('equivalentForms' in data) || (data.equivalentForms is list && data.equivalentForms.size() <= 10 && (data.equivalentForms.size() == 0 || (data.equivalentForms[0] is string && data.equivalentForms[0].size() <= 1000))))
+      && (!('tags' in data) || (data.tags is list && data.tags.size() <= 15 && (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() <= 64))))
+      && data.isShortcut is bool
+      && data.bookPage is int && data.bookPage >= 0 && data.bookPage <= 5000
+      && data.pdfPage is int && data.pdfPage >= 0 && data.pdfPage <= 5000
+      && (data.confidence is int || data.confidence is float) && data.confidence >= 0 && data.confidence <= 1
+      && data.verificationStatus is string && data.verificationStatus in ['verified', 'needs_review', 'disputed']
+      && (!('flagReason' in data) || (data.flagReason is string && data.flagReason.size() <= 1000))
+      && data.sourceFile is string && data.sourceFile.size() >= 1 && data.sourceFile.size() <= 240
+      && (!('rawExtractSnippet' in data) || (data.rawExtractSnippet is string && data.rawExtractSnippet.size() <= 2500))
+      && (!('fillBlank' in data) || (data.fillBlank is map && data.fillBlank.size() <= 6))
+      && (!('spotError' in data) || (data.spotError is map && data.spotError.size() <= 6))
+      && (!('transformation' in data) || (data.transformation is map && data.transformation.size() <= 6))
+      && (!('distractors' in data) || (data.distractors is list && data.distractors.size() <= 6 && (data.distractors.size() == 0 || (data.distractors[0] is string && data.distractors[0].size() <= 1500))))
+      && data.version is int && data.version >= 1
+      && data.updatedBy is string && data.updatedBy == request.auth.uid && data.updatedBy.size() <= 128
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidUserProgress(data, userId, formulaId) {
+      return data.keys().hasAll([
+        'userId', 'formulaId', 'attempts', 'correctCount', 'incorrectCount',
+        'avgResponseTimeMs', 'lastResponseTimeMs', 'recognitionMastery',
+        'recallMastery', 'masteryEstimate', 'fsrsStability', 'fsrsDifficulty',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'userId', 'formulaId', 'attempts', 'correctCount', 'incorrectCount',
+        'avgResponseTimeMs', 'lastResponseTimeMs', 'lastSuccessfulRecall',
+        'recentPerformance', 'recognitionMastery', 'recallMastery',
+        'masteryEstimate', 'fsrsStability', 'fsrsDifficulty', 'nextReviewDate',
+        'mistakeHistory', 'confusedWithIds', 'updatedAt'
+      ])
+      && data.userId is string && data.userId == userId && data.userId == request.auth.uid && data.userId.size() <= 128
+      && data.formulaId is string && data.formulaId == formulaId && data.formulaId.size() <= 128 && data.formulaId.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.attempts is int && data.attempts >= 0
+      && data.correctCount is int && data.correctCount >= 0
+      && data.incorrectCount is int && data.incorrectCount >= 0
+      && data.avgResponseTimeMs is int && data.avgResponseTimeMs >= 0
+      && data.lastResponseTimeMs is int && data.lastResponseTimeMs >= 0
+      && (!('lastSuccessfulRecall' in data) || data.lastSuccessfulRecall == null || data.lastSuccessfulRecall is int)
+      && (!('recentPerformance' in data) || (data.recentPerformance is list && data.recentPerformance.size() <= 15))
+      && data.recognitionMastery is int && data.recognitionMastery >= 0 && data.recognitionMastery <= 100
+      && data.recallMastery is int && data.recallMastery >= 0 && data.recallMastery <= 100
+      && data.masteryEstimate is int && data.masteryEstimate >= 0 && data.masteryEstimate <= 100
+      && (data.fsrsStability is int || data.fsrsStability is float) && data.fsrsStability >= 0
+      && (data.fsrsDifficulty is int || data.fsrsDifficulty is float) && data.fsrsDifficulty >= 1 && data.fsrsDifficulty <= 10
+      && (!('nextReviewDate' in data) || data.nextReviewDate == null || data.nextReviewDate is int)
+      && (!('mistakeHistory' in data) || (data.mistakeHistory is map && data.mistakeHistory.size() <= 10))
+      && (!('confusedWithIds' in data) || (data.confusedWithIds is map && data.confusedWithIds.size() <= 20))
+      && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+        'userId', 'xp', 'dailyXp', 'dailyGoalXp', 'streak',
+        'lastPracticeDateStr', 'hearts', 'cramUnlockAll', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'userId', 'xp', 'dailyXp', 'dailyGoalXp', 'streak',
+        'lastPracticeDateStr', 'hearts', 'cramUnlockAll', 'updatedAt'
+      ])
+      && data.userId is string && data.userId == userId && data.userId == request.auth.uid && data.userId.size() <= 128
+      && data.xp is int && data.xp >= 0
+      && data.dailyXp is int && data.dailyXp >= 0
+      && data.dailyGoalXp is int && data.dailyGoalXp >= 10 && data.dailyGoalXp <= 1000
+      && data.streak is int && data.streak >= 0
+      && data.lastPracticeDateStr is string && data.lastPracticeDateStr.size() <= 32
+      && data.hearts is int && data.hearts >= 0 && data.hearts <= 10
+      && data.cramUnlockAll is bool
+      && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidAuditLog(data, logId) {
+      return data.keys().hasAll([
+        'id', 'action', 'targetType', 'targetId', 'summary',
+        'editorUid', 'editorEmail', 'previousValueJson', 'updatedValueJson', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'id', 'action', 'targetType', 'targetId', 'summary',
+        'editorUid', 'editorEmail', 'previousValueJson', 'updatedValueJson',
+        'batchId', 'createdAt'
+      ])
+      && data.id is string && data.id == logId && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.action is string && data.action.size() >= 1 && data.action.size() <= 64
+      && data.targetType is string && data.targetType.size() >= 1 && data.targetType.size() <= 64
+      && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128
+      && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 1000
+      && data.editorUid is string && data.editorUid == request.auth.uid && data.editorUid.size() <= 128
+      && data.editorEmail is string && data.editorEmail.size() <= 160
+      && data.previousValueJson is string && data.previousValueJson.size() <= 50000
+      && data.updatedValueJson is string && data.updatedValueJson.size() <= 50000
+      && (!('batchId' in data) || (data.batchId is string && data.batchId.size() <= 128))
+      && data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    function isValidDbSnapshot(data, snapshotId) {
+      return data.keys().hasAll([
+        'id', 'label', 'triggerAction', 'formulaCount', 'chunkCount',
+        'createdByUid', 'createdByName', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'id', 'label', 'triggerAction', 'formulaCount', 'chunkCount',
+        'createdByUid', 'createdByName', 'payloadJson', 'createdAt'
+      ])
+      && data.id is string && data.id == snapshotId && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.label is string && data.label.size() >= 1 && data.label.size() <= 240
+      && data.triggerAction is string && data.triggerAction.size() >= 1 && data.triggerAction.size() <= 80
+      && data.formulaCount is int && data.formulaCount >= 0 && data.formulaCount <= 10000
+      && data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 200
+      && data.createdByUid is string && data.createdByUid == request.auth.uid && data.createdByUid.size() <= 128
+      && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 120
+      && (!('payloadJson' in data) || (data.payloadJson is string && data.payloadJson.size() <= 400000))
+      && data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    function isValidDbSnapshotChunk(data, snapshotId, chunkId) {
+      return data.keys().hasAll([
+        'id', 'snapshotId', 'chunkIndex', 'formulaCount', 'items',
+        'createdByUid', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'id', 'snapshotId', 'chunkIndex', 'formulaCount', 'items',
+        'createdByUid', 'createdAt'
+      ])
+      && data.id is string && data.id == chunkId && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.snapshotId is string && data.snapshotId == snapshotId && data.snapshotId.size() >= 1 && data.snapshotId.size() <= 128 && data.snapshotId.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex <= 200
+      && data.formulaCount is int && data.formulaCount >= 0 && data.formulaCount <= 100
+      && data.items is list && data.items.size() <= 100 && data.items.size() == data.formulaCount
+      && (data.items.size() == 0 || data.items[0] is map)
+      && data.createdByUid is string && data.createdByUid == request.auth.uid && data.createdByUid.size() <= 128
+      && data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    function isValidImportMapping(data, mappingId) {
+      return data.keys().hasAll([
+        'id', 'name', 'format', 'mappingJson', 'defaultsJson',
+        'createdByUid', 'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'id', 'name', 'format', 'mappingJson', 'defaultsJson',
+        'createdByUid', 'createdAt', 'updatedAt'
+      ])
+      && data.id is string && data.id == mappingId && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+      && data.format is string && data.format.size() <= 32
+      && data.mappingJson is string && data.mappingJson.size() <= 10000
+      && data.defaultsJson is string && data.defaultsJson.size() <= 10000
+      && data.createdByUid is string && data.createdByUid == request.auth.uid && data.createdByUid.size() <= 128
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidImportBatch(data, batchId) {
+      return data.keys().hasAll([
+        'id', 'idempotencyKey', 'filename', 'mode',
+        'addedCount', 'updatedCount', 'skippedCount', 'createdByUid', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'id', 'idempotencyKey', 'filename', 'mode',
+        'addedCount', 'updatedCount', 'skippedCount', 'createdByUid', 'createdAt'
+      ])
+      && data.id is string && data.id == batchId && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.idempotencyKey is string && data.idempotencyKey.size() >= 1 && data.idempotencyKey.size() <= 200
+      && data.filename is string && data.filename.size() >= 1 && data.filename.size() <= 240
+      && data.mode is string && data.mode.size() <= 32
+      && data.addedCount is int && data.addedCount >= 0
+      && data.updatedCount is int && data.updatedCount >= 0
+      && data.skippedCount is int && data.skippedCount >= 0
+      && data.createdByUid is string && data.createdByUid == request.auth.uid && data.createdByUid.size() <= 128
+      && data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    function isValidAdminMember(data, adminUid) {
+      return data.keys().hasAll(['uid', 'role', 'createdAt'])
+      && data.keys().hasOnly(['uid', 'role', 'createdAt'])
+      && data.uid is string && data.uid == adminUid && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.role is string && data.role == 'admin'
+      && data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    // 4. Collection Rules
+    match /formulas/{formulaId} {
+      // Publicly readable canonical formula collection
+      allow get: if isValidId(formulaId);
+      allow list: if request.query.limit <= 2000;
+
+      // Write operations strictly restricted to authenticated, verified administrators
+      allow create: if isSignedIn() && isValidId(formulaId) && isValidFormula(incoming(), formulaId) && incoming().createdAt == request.time && isAdmin();
+      allow update: if isSignedIn() && isValidId(formulaId) && isValidFormula(incoming(), formulaId) && incoming().createdAt == existing().createdAt && isAdmin();
+      allow delete: if isSignedIn() && isValidId(formulaId) && isAdmin();
+    }
+
+    match /users/{userId}/progress/{formulaId} {
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(formulaId) && request.auth.uid == userId && resource.data.userId == request.auth.uid;
+      allow list: if isSignedIn() && request.auth.uid == userId && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(userId) && isValidId(formulaId) && request.auth.uid == userId && isValidUserProgress(incoming(), userId, formulaId);
+      allow update: if isSignedIn() && isValidId(userId) && isValidId(formulaId) && request.auth.uid == userId && isValidUserProgress(incoming(), userId, formulaId) && incoming().userId == existing().userId && incoming().formulaId == existing().formulaId;
+      allow delete: if isSignedIn() && isValidId(userId) && isValidId(formulaId) && request.auth.uid == userId;
+    }
+
+    match /users/{userId}/profile/{docId} {
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(docId) && request.auth.uid == userId && resource.data.userId == request.auth.uid;
+      allow list: if isSignedIn() && request.auth.uid == userId && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(userId) && isValidId(docId) && request.auth.uid == userId && isValidUserProfile(incoming(), userId);
+      allow update: if isSignedIn() && isValidId(userId) && isValidId(docId) && request.auth.uid == userId && isValidUserProfile(incoming(), userId) && incoming().userId == existing().userId;
+      allow delete: if isSignedIn() && isValidId(userId) && isValidId(docId) && request.auth.uid == userId;
+    }
+
+    match /audit_logs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) && isAdmin();
+      allow list: if isSignedIn() && request.query.limit <= 100 && isAdmin();
+      allow create: if isSignedIn() && isValidId(logId) && isValidAuditLog(incoming(), logId) && isAdmin();
+      allow update, delete: if false;
+    }
+
+    match /db_snapshots/{snapshotId} {
+      // Publicly readable non-PII snapshot metadata so every admin and user can see and recover snapshots
+      allow get: if isValidId(snapshotId);
+      allow list: if request.query.limit <= 50;
+
+      // Creation and deletion restricted to authenticated, verified administrators
+      allow create: if isSignedIn() && isValidId(snapshotId) && isValidDbSnapshot(incoming(), snapshotId) && isAdmin();
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(snapshotId) && isAdmin();
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(snapshotId) && isValidId(chunkId);
+        allow list: if isValidId(snapshotId) && request.query.limit <= 200;
+        allow create: if isSignedIn() && isValidId(snapshotId) && isValidId(chunkId) && isValidDbSnapshotChunk(incoming(), snapshotId, chunkId) && isAdmin() && (exists(/databases/$(database)/documents/db_snapshots/$(snapshotId)) || existsAfter(/databases/$(database)/documents/db_snapshots/$(snapshotId)));
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(snapshotId) && isValidId(chunkId) && isAdmin();
+      }
+    }
+
+    match /import_mappings/{mappingId} {
+      allow get: if isSignedIn() && isValidId(mappingId) && isAdmin();
+      allow list: if isSignedIn() && request.query.limit <= 100 && isAdmin();
+      allow create: if isSignedIn() && isValidId(mappingId) && isValidImportMapping(incoming(), mappingId) && incoming().createdAt == request.time && isAdmin();
+      allow update: if isSignedIn() && isValidId(mappingId) && isValidImportMapping(incoming(), mappingId) && incoming().createdAt == existing().createdAt && incoming().createdByUid == existing().createdByUid && isAdmin();
+      allow delete: if isSignedIn() && isValidId(mappingId) && isAdmin();
+    }
+
+    match /import_batches/{batchId} {
+      allow get: if isSignedIn() && isValidId(batchId) && isAdmin();
+      allow list: if isSignedIn() && request.query.limit <= 100 && isAdmin();
+      allow create: if isSignedIn() && isValidId(batchId) && isValidImportBatch(incoming(), batchId) && isAdmin();
+      allow update, delete: if false;
+    }
+
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || isAdmin());
+      allow list: if isSignedIn() && request.query.limit <= 100 && isAdmin();
+      allow create: if isSignedIn() && isValidId(adminUid) && isValidAdminMember(incoming(), adminUid) && isAdmin();
+      allow update: if isSignedIn() && isValidId(adminUid) && isValidAdminMember(incoming(), adminUid) && incoming().uid == existing().uid && isAdmin();
+      allow delete: if isSignedIn() && isValidId(adminUid) && isAdmin();
+    }
+  }
+}

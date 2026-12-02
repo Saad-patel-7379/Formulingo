@@ -1,0 +1,213 @@
+{
+  "entities": {
+    "Formula": {
+      "title": "Formula",
+      "description": "Canonical JEE formula record with mathematical notation, metadata, taxonomy, and exercise templates.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subject": { "type": "string", "maxLength": 80 },
+        "branch": { "type": "string", "maxLength": 80 },
+        "unitGroup": { "type": "string", "maxLength": 80 },
+        "chapterNum": { "type": "integer" },
+        "chapter": { "type": "string", "maxLength": 160 },
+        "topic": { "type": "string", "maxLength": 160 },
+        "family": { "type": "string", "maxLength": 160 },
+        "name": { "type": "string", "maxLength": 240 },
+        "latex": { "type": "string", "maxLength": 2000 },
+        "lhs": { "type": "string", "maxLength": 1000 },
+        "rhs": { "type": "string", "maxLength": 1500 },
+        "variables": { "type": "string", "maxLength": 1500 },
+        "conditions": { "type": "string", "maxLength": 2000 },
+        "units": { "type": "string", "maxLength": 300 },
+        "mnemonic": { "type": "string", "maxLength": 1000 },
+        "explanation": { "type": "string", "maxLength": 2000 },
+        "isShortcut": { "type": "boolean" },
+        "bookPage": { "type": "integer" },
+        "pdfPage": { "type": "integer" },
+        "confidence": { "type": "number" },
+        "verificationStatus": { "type": "string", "enum": ["verified", "needs_review", "disputed"], "maxLength": 32 },
+        "flagReason": { "type": "string", "maxLength": 1000 },
+        "sourceFile": { "type": "string", "maxLength": 240 },
+        "rawExtractSnippet": { "type": "string", "maxLength": 2500 },
+        "version": { "type": "integer" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "subject", "unitGroup", "chapterNum", "chapter", "topic", "name", "latex", "lhs", "rhs", "conditions", "isShortcut", "bookPage", "pdfPage", "confidence", "verificationStatus", "sourceFile", "version", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "UserProgress": {
+      "title": "UserProgress",
+      "description": "Per-user FSRS spaced repetition mastery state for a single formula.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "formulaId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "attempts": { "type": "integer" },
+        "correctCount": { "type": "integer" },
+        "incorrectCount": { "type": "integer" },
+        "avgResponseTimeMs": { "type": "integer" },
+        "lastResponseTimeMs": { "type": "integer" },
+        "recognitionMastery": { "type": "integer" },
+        "recallMastery": { "type": "integer" },
+        "masteryEstimate": { "type": "integer" },
+        "fsrsStability": { "type": "number" },
+        "fsrsDifficulty": { "type": "number" },
+        "nextReviewDate": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "formulaId", "attempts", "correctCount", "incorrectCount", "avgResponseTimeMs", "lastResponseTimeMs", "recognitionMastery", "recallMastery", "masteryEstimate", "fsrsStability", "fsrsDifficulty", "updatedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Per-user gamification stats and preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "xp": { "type": "integer" },
+        "dailyXp": { "type": "integer" },
+        "dailyGoalXp": { "type": "integer" },
+        "streak": { "type": "integer" },
+        "lastPracticeDateStr": { "type": "string", "maxLength": 32 },
+        "hearts": { "type": "integer" },
+        "cramUnlockAll": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "xp", "dailyXp", "dailyGoalXp", "streak", "lastPracticeDateStr", "hearts", "cramUnlockAll", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable administrative audit trail entry for database mutations.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "maxLength": 64 },
+        "targetType": { "type": "string", "maxLength": 64 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 1000 },
+        "editorUid": { "type": "string", "maxLength": 128 },
+        "editorEmail": { "type": "string", "maxLength": 160 },
+        "previousValueJson": { "type": "string", "maxLength": 50000 },
+        "updatedValueJson": { "type": "string", "maxLength": 50000 },
+        "batchId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "action", "targetType", "targetId", "summary", "editorUid", "editorEmail", "previousValueJson", "updatedValueJson", "createdAt"]
+    },
+    "DbSnapshot": {
+      "title": "DbSnapshot",
+      "description": "Versioned snapshot metadata of canonical formula records for safe rollback across all admins and users.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "label": { "type": "string", "maxLength": 240 },
+        "triggerAction": { "type": "string", "maxLength": 80 },
+        "formulaCount": { "type": "integer" },
+        "chunkCount": { "type": "integer" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "payloadJson": { "type": "string", "maxLength": 400000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "label", "triggerAction", "formulaCount", "chunkCount", "createdByUid", "createdByName", "createdAt"]
+    },
+    "DbSnapshotChunk": {
+      "title": "DbSnapshotChunk",
+      "description": "Chunked native formula list belonging to a versioned database snapshot.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "snapshotId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chunkIndex": { "type": "integer" },
+        "formulaCount": { "type": "integer" },
+        "items": { "type": "array", "items": { "type": "object" } },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "snapshotId", "chunkIndex", "formulaCount", "items", "createdByUid", "createdAt"]
+    },
+    "ImportMapping": {
+      "title": "ImportMapping",
+      "description": "Saved column/field mapping preset for Universal Data Importer.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "format": { "type": "string", "maxLength": 32 },
+        "mappingJson": { "type": "string", "maxLength": 10000 },
+        "defaultsJson": { "type": "string", "maxLength": 10000 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "format", "mappingJson", "defaultsJson", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "ImportBatch": {
+      "title": "ImportBatch",
+      "description": "Idempotency record for completed universal import batches.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "idempotencyKey": { "type": "string", "maxLength": 200 },
+        "filename": { "type": "string", "maxLength": 240 },
+        "mode": { "type": "string", "maxLength": 32 },
+        "addedCount": { "type": "integer" },
+        "updatedCount": { "type": "integer" },
+        "skippedCount": { "type": "integer" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "idempotencyKey", "filename", "mode", "addedCount", "updatedCount", "skippedCount", "createdByUid", "createdAt"]
+    },
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Administrator registry record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["admin"], "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "role", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/formulas/{formulaId}": {
+      "schema": { "$ref": "#/entities/Formula" },
+      "description": "Publicly readable canonical formula collection; writes restricted to admins."
+    },
+    "/users/{userId}/progress/{formulaId}": {
+      "schema": { "$ref": "#/entities/UserProgress" },
+      "description": "Per-user FSRS mastery state."
+    },
+    "/users/{userId}/profile/{docId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Per-user gamification profile."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable admin change audit logs."
+    },
+    "/db_snapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/DbSnapshot" },
+      "description": "Publicly viewable database snapshot metadata for recovery across all admins and users; writes restricted to admins."
+    },
+    "/db_snapshots/{snapshotId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/DbSnapshotChunk" },
+      "description": "Publicly readable formula chunks belonging to a database snapshot; writes restricted to admins."
+    },
+    "/import_mappings/{mappingId}": {
+      "schema": { "$ref": "#/entities/ImportMapping" },
+      "description": "Saved import column mappings."
+    },
+    "/import_batches/{batchId}": {
+      "schema": { "$ref": "#/entities/ImportBatch" },
+      "description": "Import idempotency ledger."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Admin authorization registry."
+    }
+  }
+}
