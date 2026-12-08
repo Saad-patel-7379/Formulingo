@@ -3,8 +3,17 @@ import JSZip from 'jszip';
 import type { FormulaRecord } from '../types/formula';
 import { createDefaultMasteryRecord } from './fsrsEngine';
 import { MathValidator } from './mathValidator';
+import {
+  GOOGLE_SHEETS_MIME,
+  parseLocalWorkbook,
+  type NormalizedWorkbook,
+} from './normalizedWorkbook';
 import { sanitizeFormulaRecord } from './storageAdapter';
-import { parseFpg10Expression } from './fpg10Parser';
+import {
+  auditTrigAngleUnitsInAst,
+  normalizeLatexSymbolToFpgIdentifier,
+  parseFpg11Expression,
+} from './fpg10Parser';
 import {
   DIRECTED_FORMULA_RELATIONSHIP_TYPES,
   MUTATION_TYPE_OPERATOR_MATRIX,
@@ -363,21 +372,10 @@ interface RawPopulatedRow {
   values: Record<string, unknown>;
 }
 
-function readSheetRowsUnbounded(
-  wb: XLSX.WorkBook,
-  sheetName: string
+function readMatrixRowsUnbounded(
+  matrix: unknown[][]
 ): { headers: string[]; rows: RawPopulatedRow[] } {
-  const ws = wb.Sheets[sheetName];
-  if (!ws) return { headers: [], rows: [] };
-
-  const matrix = XLSX.utils.sheet_to_json<unknown[]>(ws, {
-    header: 1,
-    defval: '',
-    blankrows: true,
-    raw: false,
-  });
-
-  if (matrix.length === 0) return { headers: [], rows: [] };
+  if (!matrix || matrix.length === 0) return { headers: [], rows: [] };
 
   const headerRow = (matrix[0] || []).map((cell) => cellToTrimmedString(cell));
   let lastNonEmptyHeader = headerRow.length - 1;
@@ -410,10 +408,10 @@ function readSheetRowsUnbounded(
   return { headers, rows };
 }
 
-function buildControlledVocabularies(
-  wb: XLSX.WorkBook
+function buildControlledVocabulariesFromMatrix(
+  matrix: unknown[][]
 ): { headers: string[]; vocab: V120ControlledVocabularies } {
-  const { headers, rows } = readSheetRowsUnbounded(wb, 'ControlledValues');
+  const { headers, rows } = readMatrixRowsUnbounded(matrix);
   const vocab = {} as V120ControlledVocabularies;
   for (const col of V120_CONTROLLED_VALUE_COLUMNS) {
     vocab[col] = [];
@@ -431,17 +429,71 @@ function buildControlledVocabularies(
   return { headers, vocab };
 }
 
+async function resolveStructureMetaForNormalizedWorkbook(
+  normalized: NormalizedWorkbook
+): Promise<V120WorkbookStructureMeta> {
+  if (normalized.ooxmlStructure) {
+    return normalized.ooxmlStructure;
+  }
+  if (normalized.rawBuffer && normalized.source.originFormat === 'xlsx') {
+    return inspectXlsxWorkbookStructure(normalized.rawBuffer);
+  }
+
+  // Native Google Sheets or non-OOXML tabular source: build equivalent structural metadata
+  const worksheetOrder = normalized.sheets.map((s) => s.name);
+  const tables: Record<string, V120ExcelTableMeta> = {};
+  const dataValidationsBySheet: Record<string, V120DataValidationMeta[]> = {};
+  const sheetValidationCounts: Record<string, number> = {};
+  const mergedCellsBySheet: Record<string, string[]> = {};
+
+  for (const sheet of normalized.sheets) {
+    dataValidationsBySheet[sheet.name] = [];
+    sheetValidationCounts[sheet.name] = 0;
+    mergedCellsBySheet[sheet.name] = [...(sheet.merges || [])];
+
+    const contract = (V120_TABLES as Record<string, (typeof V120_TABLES)[V120TableSheetName]>)[
+      sheet.name
+    ];
+    if (contract) {
+      const { headers } = readMatrixRowsUnbounded(sheet.rows);
+      tables[contract.tableName] = {
+        name: contract.tableName,
+        displayName: contract.tableName,
+        sheet: sheet.name,
+        ref: `A1:${XLSX.utils.encode_col(Math.max(0, headers.length - 1))}${Math.max(1, sheet.rowCount)}`,
+        columns: headers,
+      };
+    }
+  }
+
+  return {
+    worksheetOrder,
+    tables,
+    definedNames: { ...(normalized.namedRanges || {}) },
+    dataValidationsBySheet,
+    sheetValidationCounts,
+    totalDataValidations: 0,
+    mergedCellsBySheet,
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /* 4. Full Pre-Import Validation Engine (All Rules + Production Gate)         */
 /* -------------------------------------------------------------------------- */
 
-export async function parseAndValidateV120Workbook(
-  buffer: ArrayBuffer | Uint8Array,
-  filename = 'workbook.xlsx'
+/**
+ * Primary unified v1.2.0 parser & validator that operates directly on `NormalizedWorkbook`
+ * (used identically by Local .xlsx, Drive .xlsx, and Native Google Sheets).
+ */
+export async function parseAndValidateNormalizedV120Workbook(
+  normalized: NormalizedWorkbook
 ): Promise<V120ParsedWorkbook> {
-  const bytes = toUint8Array(buffer);
-  const wb = XLSX.read(bytes, { type: 'array', cellDates: true });
-  const structure = await inspectXlsxWorkbookStructure(bytes);
+  const filename = normalized.source.fileName || 'workbook.xlsx';
+  const structure = await resolveStructureMetaForNormalizedWorkbook(normalized);
+  const isNativeGoogleSheets =
+    normalized.source.originFormat === 'google-sheets' ||
+    normalized.source.mimeType === GOOGLE_SHEETS_MIME;
+  const requireOoxmlTables = !isNativeGoogleSheets && Boolean(normalized.rawBuffer);
 
   const blockingErrors: V120ValidationIssue[] = [];
   const warnings: V120ValidationIssue[] = [];
@@ -454,6 +506,7 @@ export async function parseAndValidateV120Workbook(
   };
 
   // A. Worksheet Presence & Order Checks
+  const sheetByName = new Map(normalized.sheets.map((s) => [s.name, s]));
   const presentSheets = new Set(structure.worksheetOrder);
   for (const expectedSheet of V120_WORKSHEET_ORDER) {
     if (!presentSheets.has(expectedSheet)) {
@@ -476,7 +529,7 @@ export async function parseAndValidateV120Workbook(
     );
   }
 
-  // B. Excel Table Presence, Assignment & Exact Headers + Merged Cell Check
+  // B. Table Presence, Assignment & Exact Headers + Merged Cell Check
   const sheetRawRowsMap: Record<string, RawPopulatedRow[]> = {};
 
   for (const sheetName of [...V120_DATASET_SHEETS, 'ControlledValues'] as V120TableSheetName[]) {
@@ -495,7 +548,8 @@ export async function parseAndValidateV120Workbook(
       );
     }
 
-    const { headers, rows } = readSheetRowsUnbounded(wb, sheetName);
+    const sheetObj = sheetByName.get(sheetName);
+    const { headers, rows } = readMatrixRowsUnbounded(sheetObj?.rows || []);
     sheetRawRowsMap[sheetName] = rows;
 
     const expectedCols = contract.columns;
@@ -520,39 +574,42 @@ export async function parseAndValidateV120Workbook(
       );
     }
 
-    const tbl = structure.tables[contract.tableName];
-    if (!tbl) {
-      addError(
-        'MISSING_EXCEL_TABLE',
-        sheetName,
-        `Required Excel Table '${contract.tableName}' was not found on worksheet '${sheetName}'.`
-      );
-    } else {
-      if (tbl.sheet !== sheetName) {
+    if (requireOoxmlTables) {
+      const tbl = structure.tables[contract.tableName];
+      if (!tbl) {
         addError(
-          'MISPLACED_EXCEL_TABLE',
+          'MISSING_EXCEL_TABLE',
           sheetName,
-          `Excel Table '${contract.tableName}' is on sheet '${tbl.sheet}' instead of '${sheetName}'.`
+          `Required Excel Table '${contract.tableName}' was not found on worksheet '${sheetName}'.`
         );
-      }
-      const tblColsMatch =
-        tbl.columns.length === expectedCols.length &&
-        expectedCols.every((col, idx) => tbl.columns[idx] === col);
-      if (!tblColsMatch) {
-        addError(
-          'EXCEL_TABLE_HEADER_MISMATCH',
-          sheetName,
-          `Excel Table '${contract.tableName}' columns do not match v1.2.0 contract.`
-        );
+      } else {
+        if (tbl.sheet !== sheetName) {
+          addError(
+            'MISPLACED_EXCEL_TABLE',
+            sheetName,
+            `Excel Table '${contract.tableName}' is on sheet '${tbl.sheet}' instead of '${sheetName}'.`
+          );
+        }
+        const tblColsMatch =
+          tbl.columns.length === expectedCols.length &&
+          expectedCols.every((col, idx) => tbl.columns[idx] === col);
+        if (!tblColsMatch) {
+          addError(
+            'EXCEL_TABLE_HEADER_MISMATCH',
+            sheetName,
+            `Excel Table '${contract.tableName}' columns do not match v1.2.0 contract.`
+          );
+        }
       }
     }
   }
 
   // C. Dynamic ControlledValues & Defined Names Validation
-  const { vocab: controlledValues } = buildControlledVocabularies(wb);
+  const cvSheet = sheetByName.get('ControlledValues');
+  const { vocab: controlledValues } = buildControlledVocabulariesFromMatrix(cvSheet?.rows || []);
 
   for (const [dnName, cvCol] of Object.entries(V120_DEFINED_NAME_TO_CV_COL)) {
-    if (!structure.definedNames[dnName]) {
+    if (requireOoxmlTables && !structure.definedNames[dnName]) {
       addWarning(
         'MISSING_DEFINED_NAME',
         'ControlledValues',
@@ -580,14 +637,6 @@ export async function parseAndValidateV120Workbook(
         );
       }
     }
-  }
-
-  const cvSets: Record<V120ControlledValueColumn, Set<string>> = {} as Record<
-    V120ControlledValueColumn,
-    Set<string>
-  >;
-  for (const col of V120_CONTROLLED_VALUE_COLUMNS) {
-    cvSets[col] = new Set(controlledValues[col] || []);
   }
 
   // D. Typed Extraction of All 13 Dataset Tables
@@ -807,6 +856,68 @@ export async function parseAndValidateV120Workbook(
     DistractorRules,
     ControlledValues: controlledValues,
   };
+
+  return validateV120Dataset(dataset, structure, filename, blockingErrors, warnings);
+}
+
+/**
+ * Backward-compatible wrapper for local binary `.xlsx` ArrayBuffer / Uint8Array inputs.
+ * Delegates straight through `parseLocalWorkbook` -> `parseAndValidateNormalizedV120Workbook`
+ * so binary uploads and Google Sheets share 100% of the validation engine.
+ */
+export async function parseAndValidateV120Workbook(
+  buffer: ArrayBuffer | Uint8Array,
+  filename = 'workbook.xlsx'
+): Promise<V120ParsedWorkbook> {
+  const normalized = await parseLocalWorkbook(buffer, filename);
+  return parseAndValidateNormalizedV120Workbook(normalized);
+}
+
+/**
+ * Pure relational v1.2.0 dataset validator shared by both initial workbook parsing and
+ * post-selection dependency subset verification.
+ */
+export function validateV120Dataset(
+  dataset: V120WorkbookDataset,
+  structure: V120WorkbookStructureMeta,
+  filename: string,
+  initialBlockingErrors: V120ValidationIssue[] = [],
+  initialWarnings: V120ValidationIssue[] = []
+): V120ParsedWorkbook {
+  const {
+    Manifest,
+    ChapterRegistry,
+    Topics,
+    Concepts,
+    FormulaFamilies,
+    Formulas,
+    FormulaComponents,
+    FormulaConstraints,
+    Variables,
+    FormulaRelationships,
+    ConceptRelationships,
+    FormulaKeywords,
+    DistractorRules,
+    ControlledValues: controlledValues,
+  } = dataset;
+
+  const blockingErrors: V120ValidationIssue[] = [...initialBlockingErrors];
+  const warnings: V120ValidationIssue[] = [...initialWarnings];
+
+  const addError = (code: string, sheet: string, message: string, row?: number, column?: string) => {
+    blockingErrors.push({ severity: 'error', code, sheet, row, column, message });
+  };
+  const addWarning = (code: string, sheet: string, message: string, row?: number, column?: string) => {
+    warnings.push({ severity: 'warning', code, sheet, row, column, message });
+  };
+
+  const cvSets: Record<V120ControlledValueColumn, Set<string>> = {} as Record<
+    V120ControlledValueColumn,
+    Set<string>
+  >;
+  for (const col of V120_CONTROLLED_VALUE_COLUMNS) {
+    cvSets[col] = new Set(controlledValues[col] || []);
+  }
 
   // E. Manifest & Schema Version Enforcement
   let schemaVersionDetected: string | null = null;
@@ -1167,39 +1278,99 @@ export async function parseAndValidateV120Workbook(
 
   // Variables Validation
   const varSymbolsByFormula = new Map<string, Set<string>>();
+  const normalizedVarSymbolsByFormula = new Map<string, Set<string>>();
+  const variablesByFormula = new Map<string, V120VariableRow[]>();
   for (const v of Variables) {
     if (v.formula_id && !formulaById.has(v.formula_id)) {
       addError('BROKEN_FK', 'Variables', `Variables.formula_id '${v.formula_id}' does not exist in Formulas.`, v.__rowNum, 'formula_id');
-    } else if (v.formula_id && v.symbol_latex) {
-      const symSet = varSymbolsByFormula.get(v.formula_id) || new Set<string>();
-      if (symSet.has(v.symbol_latex)) {
-        addWarning('DUPLICATE_VARIABLE_SYMBOL', 'Variables', `Duplicate symbol_latex '${v.symbol_latex}' for formula '${v.formula_id}'.`, v.__rowNum, 'symbol_latex');
+    } else if (v.formula_id) {
+      const varRows = variablesByFormula.get(v.formula_id) || [];
+      varRows.push(v);
+      variablesByFormula.set(v.formula_id, varRows);
+
+      if (v.symbol_latex) {
+        const symSet = varSymbolsByFormula.get(v.formula_id) || new Set<string>();
+        if (symSet.has(v.symbol_latex)) {
+          addWarning('DUPLICATE_VARIABLE_SYMBOL', 'Variables', `Duplicate symbol_latex '${v.symbol_latex}' for formula '${v.formula_id}'.`, v.__rowNum, 'symbol_latex');
+        }
+        symSet.add(v.symbol_latex);
+        varSymbolsByFormula.set(v.formula_id, symSet);
+
+        const normSet = normalizedVarSymbolsByFormula.get(v.formula_id) || new Set<string>();
+        const normSym = normalizeLatexSymbolToFpgIdentifier(v.symbol_latex);
+        if (normSym) normSet.add(normSym);
+        normalizedVarSymbolsByFormula.set(v.formula_id, normSet);
       }
-      symSet.add(v.symbol_latex);
-      varSymbolsByFormula.set(v.formula_id, symSet);
     }
   }
 
-  // FormulaConstraints Validation (FK + Formal FPG-1.0 Parser)
+  // FormulaConstraints Validation (FK + Formal FPG-1.1 Parser + Trig Angle-Unit Audit)
   for (const cst of FormulaConstraints) {
     if (cst.formula_id && !formulaById.has(cst.formula_id)) {
       addError('BROKEN_FK', 'FormulaConstraints', `FormulaConstraints.formula_id '${cst.formula_id}' does not exist in Formulas.`, cst.__rowNum, 'formula_id');
     }
+    const formulaVars = cst.formula_id ? variablesByFormula.get(cst.formula_id) || [] : [];
+    const normalizedDeclared = cst.formula_id
+      ? normalizedVarSymbolsByFormula.get(cst.formula_id)
+      : undefined;
+
     if (cst.machine_expression) {
-      const parsedExpr = parseFpg10Expression(cst.machine_expression);
+      const parsedExpr = parseFpg11Expression(cst.machine_expression);
       if (!parsedExpr.valid) {
         addError(
           parsedExpr.errorCode || 'FPG_INVALID_EXPRESSION',
           'FormulaConstraints',
-          `Invalid FPG-1.0 machine_expression '${cst.machine_expression}': ${parsedExpr.error}`,
+          `Invalid FPG-1.1 machine_expression '${cst.machine_expression}': ${parsedExpr.error}`,
           cst.__rowNum,
           'machine_expression'
         );
+      } else if (parsedExpr.ast) {
+        if (parsedExpr.trigCalls.length > 0) {
+          const trigAudit = auditTrigAngleUnitsInAst(parsedExpr.ast, formulaVars);
+          for (const conflictMsg of trigAudit.conflictingErrors) {
+            addError(
+              'FPG_CONFLICTING_ANGLE_UNITS',
+              'FormulaConstraints',
+              `Constraint '${cst.constraint_id}' has conflicting trig angle units in '${cst.machine_expression}': ${conflictMsg}`,
+              cst.__rowNum,
+              'machine_expression'
+            );
+          }
+          for (const ambigMsg of trigAudit.ambiguousWarnings) {
+            addWarning(
+              'FPG_AMBIGUOUS_ANGLE_UNIT',
+              'FormulaConstraints',
+              `Constraint '${cst.constraint_id}' trig expression '${cst.machine_expression}' lacks explicit angle units ('rad'/'deg') in Variables.units: ${ambigMsg}`,
+              cst.__rowNum,
+              'machine_expression'
+            );
+          }
+        }
+
+        if (normalizedDeclared && normalizedDeclared.size > 0) {
+          for (const ident of parsedExpr.identifiers) {
+            if (ident === 'pi') continue;
+            const normIdent = normalizeLatexSymbolToFpgIdentifier(ident);
+            if (!normalizedDeclared.has(ident) && !normalizedDeclared.has(normIdent)) {
+              addWarning(
+                'FPG_UNDECLARED_VARIABLE',
+                'FormulaConstraints',
+                `Constraint '${cst.constraint_id}' references identifier '${ident}' in '${cst.machine_expression}', which is not declared in Variables for formula '${cst.formula_id}'.`,
+                cst.__rowNum,
+                'machine_expression'
+              );
+            }
+          }
+        }
       }
     }
     if (cst.formula_id && cst.target_symbol_latex) {
       const declared = varSymbolsByFormula.get(cst.formula_id);
-      if (declared && declared.size > 0 && !declared.has(cst.target_symbol_latex)) {
+      const normTarget = normalizeLatexSymbolToFpgIdentifier(cst.target_symbol_latex);
+      const isDeclared =
+        (declared && declared.has(cst.target_symbol_latex)) ||
+        (normalizedDeclared && normTarget && normalizedDeclared.has(normTarget));
+      if (declared && declared.size > 0 && !isDeclared) {
         addWarning('LATEX_SYMBOL_UNDECLARED', 'FormulaConstraints', `Constraint '${cst.constraint_id}' targets symbol '${cst.target_symbol_latex}', which is not declared in Variables for formula '${cst.formula_id}'.`, cst.__rowNum, 'target_symbol_latex');
       }
     }
@@ -1313,15 +1484,36 @@ export async function parseAndValidateV120Workbook(
     }
 
     if (dr.constraint_guard_expr) {
-      const parsedGuard = parseFpg10Expression(dr.constraint_guard_expr);
+      const parsedGuard = parseFpg11Expression(dr.constraint_guard_expr);
       if (!parsedGuard.valid) {
         addError(
           parsedGuard.errorCode || 'FPG_INVALID_EXPRESSION',
           'DistractorRules',
-          `Invalid FPG-1.0 constraint_guard_expr '${dr.constraint_guard_expr}': ${parsedGuard.error}`,
+          `Invalid FPG-1.1 constraint_guard_expr '${dr.constraint_guard_expr}': ${parsedGuard.error}`,
           dr.__rowNum,
           'constraint_guard_expr'
         );
+      } else if (parsedGuard.ast && parsedGuard.trigCalls.length > 0 && dr.target_formula_id) {
+        const formulaVars = variablesByFormula.get(dr.target_formula_id) || [];
+        const trigAudit = auditTrigAngleUnitsInAst(parsedGuard.ast, formulaVars);
+        for (const conflictMsg of trigAudit.conflictingErrors) {
+          addError(
+            'FPG_CONFLICTING_ANGLE_UNITS',
+            'DistractorRules',
+            `DistractorRule '${dr.distractor_rule_id}' has conflicting trig angle units in '${dr.constraint_guard_expr}': ${conflictMsg}`,
+            dr.__rowNum,
+            'constraint_guard_expr'
+          );
+        }
+        for (const ambigMsg of trigAudit.ambiguousWarnings) {
+          addWarning(
+            'FPG_AMBIGUOUS_ANGLE_UNIT',
+            'DistractorRules',
+            `DistractorRule '${dr.distractor_rule_id}' trig guard '${dr.constraint_guard_expr}' lacks explicit angle units ('rad'/'deg') in Variables.units: ${ambigMsg}`,
+            dr.__rowNum,
+            'constraint_guard_expr'
+          );
+        }
       }
     }
   }

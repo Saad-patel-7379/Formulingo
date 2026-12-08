@@ -330,7 +330,12 @@ test('11. FPG-1.0 parser validates valid expressions and rejects undocumented fu
   assert.equal(unknownFn.valid, false);
   assert.equal(unknownFn.errorCode, 'FPG_UNKNOWN_FUNCTION');
 
-  const unknownArithFn = parseFpg10Expression('sin(x) > 0');
+  // Native trig function sin(x) is supported in FPG-1.1
+  const validTrig = parseFpg10Expression('sin(x) > 0');
+  assert.equal(validTrig.valid, true);
+  assert.equal(validTrig.grammarVersion, '1.1');
+
+  const unknownArithFn = parseFpg10Expression('sec(x) > 0');
   assert.equal(unknownArithFn.valid, false);
   assert.equal(unknownArithFn.errorCode, 'FPG_UNKNOWN_FUNCTION');
 

@@ -43,30 +43,22 @@ import { sanitizeFormulaRecord } from './storageAdapter';
 import type { RelationalChapterPackage } from './v120Schema';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const firestoreDatabaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+export const db = firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
 export const auth = getAuth(app);
 
-export const GOOGLE_DRIVE_SCOPES = [
-  'https://www.googleapis.com/auth/drive',
-  'https://www.googleapis.com/auth/drive.activity',
-  'https://www.googleapis.com/auth/drive.activity.readonly',
-  'https://www.googleapis.com/auth/drive.appdata',
-  'https://www.googleapis.com/auth/drive.apps.readonly',
+export const GOOGLE_WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
-  'https://www.googleapis.com/auth/drive.install',
-  'https://www.googleapis.com/auth/drive.meet.readonly',
-  'https://www.googleapis.com/auth/drive.metadata',
   'https://www.googleapis.com/auth/drive.metadata.readonly',
-  'https://www.googleapis.com/auth/drive.photos.readonly',
-  'https://www.googleapis.com/auth/drive.readonly',
-  'https://www.googleapis.com/auth/drive.scripts',
-];
+  'https://www.googleapis.com/auth/spreadsheets.readonly',
+] as const;
 
-const googleProvider = new GoogleAuthProvider();
-GOOGLE_DRIVE_SCOPES.forEach((scope) => googleProvider.addScope(scope));
+export const GOOGLE_DRIVE_SCOPES = [...GOOGLE_WORKSPACE_SCOPES];
 
 let isSigningIn = false;
 let cachedAccessToken: string | null = null;
+let cachedAccessTokenObtainedAt = 0;
+const ACCESS_TOKEN_SOFT_TTL_MS = 50 * 60 * 1000; // 50 minutes (Google OAuth tokens expire at 60 min)
 
 export const BOOTSTRAPPED_ADMIN_EMAILS = ['psaad2009@gmail.com', 'psaad005@gmail.com'];
 
@@ -164,18 +156,26 @@ export async function checkUserAdminStatus(user: User | null): Promise<boolean> 
   }
 }
 
-export const googleSignIn = async (): Promise<{
+export const googleSignIn = async (options?: {
+  forceConsent?: boolean;
+}): Promise<{
   user: User;
   accessToken: string;
   isAdmin: boolean;
 } | null> => {
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, googleProvider);
+    const provider = new GoogleAuthProvider();
+    GOOGLE_WORKSPACE_SCOPES.forEach((scope) => provider.addScope(scope));
+    if (options?.forceConsent) {
+      provider.setCustomParameters({ prompt: 'consent' });
+    }
+    const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
-    cachedAccessToken = credential?.accessToken || '';
+    cachedAccessToken = credential?.accessToken || null;
+    cachedAccessTokenObtainedAt = cachedAccessToken ? Date.now() : 0;
     const isAdmin = await checkUserAdminStatus(result.user);
-    return { user: result.user, accessToken: cachedAccessToken, isAdmin };
+    return { user: result.user, accessToken: cachedAccessToken || '', isAdmin };
   } catch (error) {
     console.error('Sign in error:', error);
     throw error;
@@ -184,11 +184,56 @@ export const googleSignIn = async (): Promise<{
   }
 };
 
-export const getAccessToken = (): string | null => cachedAccessToken;
+export const getAccessToken = (): string | null => {
+  if (!cachedAccessToken) return null;
+  if (
+    cachedAccessTokenObtainedAt > 0 &&
+    Date.now() - cachedAccessTokenObtainedAt > ACCESS_TOKEN_SOFT_TTL_MS
+  ) {
+    cachedAccessToken = null;
+    cachedAccessTokenObtainedAt = 0;
+    return null;
+  }
+  return cachedAccessToken;
+};
+
+export const invalidateAccessToken = (): void => {
+  cachedAccessToken = null;
+  cachedAccessTokenObtainedAt = 0;
+};
+
+/**
+ * Reuses the cached in-memory Google Workspace OAuth token when valid, avoiding
+ * redundant authentication popups. Only triggers interactive Google sign-in if
+ * the token is missing, expired, or explicitly forced to refresh.
+ */
+export const ensureGoogleAccessToken = async (options?: {
+  forceRefresh?: boolean;
+}): Promise<{ accessToken: string; user: User | null; isAdmin: boolean; prompted: boolean }> => {
+  if (!options?.forceRefresh) {
+    const existing = getAccessToken();
+    if (existing) {
+      const currentUser = auth.currentUser;
+      const isAdmin = currentUser ? await checkUserAdminStatus(currentUser) : false;
+      return { accessToken: existing, user: currentUser, isAdmin, prompted: false };
+    }
+  }
+  const signedIn = await googleSignIn({ forceConsent: Boolean(options?.forceRefresh) });
+  if (!signedIn?.accessToken) {
+    throw new Error('NEEDS_GOOGLE_AUTH');
+  }
+  return {
+    accessToken: signedIn.accessToken,
+    user: signedIn.user,
+    isAdmin: signedIn.isAdmin,
+    prompted: true,
+  };
+};
 
 export const logout = async (): Promise<void> => {
   await auth.signOut();
   cachedAccessToken = null;
+  cachedAccessTokenObtainedAt = 0;
 };
 
 // =========================================================================
@@ -1178,14 +1223,18 @@ export async function listDriveFormulaFiles(): Promise<DriveFileSummary[]> {
   const token = getAccessToken();
   if (!token) throw new Error('NEEDS_GOOGLE_AUTH');
   const q = encodeURIComponent(
-    "trashed = false and (name contains 'formulingo' or name contains 'Formula' or mimeType = 'application/json' or mimeType = 'application/pdf' or mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')"
+    "trashed = false and (mimeType = 'application/vnd.google-apps.spreadsheet' or mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' or mimeType = 'application/vnd.ms-excel' or mimeType = 'application/json' or name contains 'formulingo' or name contains 'Formula')"
   );
   const res = await fetch(
-    `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=20&fields=files(id,name,mimeType,modifiedTime,size)&orderBy=modifiedTime desc`,
+    `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=30&fields=files(id,name,mimeType,modifiedTime,size)&orderBy=modifiedTime desc`,
     {
       headers: { Authorization: `Bearer ${token}` },
     }
   );
+  if (res.status === 401) {
+    invalidateAccessToken();
+    throw new Error('TOKEN_EXPIRED');
+  }
   if (!res.ok) {
     throw new Error(`Google Drive API error (${res.status})`);
   }

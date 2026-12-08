@@ -15,6 +15,8 @@ import { isFormulaDue, isFormulaWeak, RECOGNITION_MODES, selectAdaptiveModeForFo
 import { validateLatexSyntax } from './mathRenderer';
 import { MathValidator } from './mathValidator';
 import { storage } from './storageAdapter';
+import { buildRelationalRuleDistractorCandidates } from './fpgRuntimeEvaluator';
+import type { RelationalChapterPackage } from './v120Schema';
 
 export interface DistractorCandidate {
   candidateId: string;
@@ -1125,7 +1127,13 @@ export const FormulaDistractorEngine = {
       mode = 'recognition',
       targetAnswer = null,
       count = 3,
-    }: { mode?: string; targetAnswer?: string | null; count?: number } = {}
+      relationalPackages,
+    }: {
+      mode?: string;
+      targetAnswer?: string | null;
+      count?: number;
+      relationalPackages?: RelationalChapterPackage[];
+    } = {}
   ) {
     const isFullEquation =
       (mode === 'recognition' || mode === 'reverse_recall' || mode === 'shortcut') &&
@@ -1134,13 +1142,39 @@ export const FormulaDistractorEngine = {
       targetAnswer || (isFullEquation ? record.latex : record.rhs || record.latex) || ''
     ).trim();
 
-    const { parsed, candidates } = this.generateRawCandidates(record, {
+    const { parsed, candidates: heuristicCandidates } = this.generateRawCandidates(record, {
       targetExpr: canonicalCorrect,
       isFullEquation,
     });
 
+    const relationalResult = buildRelationalRuleDistractorCandidates(record, relationalPackages, {
+      mode,
+      canonicalCorrect,
+      rhsLatex: parsed.rhs || canonicalCorrect,
+      isFullEquation,
+    });
+
+    const candidates: DistractorCandidate[] = [
+      ...relationalResult.candidates.map((c) => ({
+        candidateId: c.candidateId,
+        latex: c.latex,
+        rhsLatex: c.rhsLatex,
+        strategy: c.strategy,
+        category: c.category,
+        description: c.description,
+        basePlausibility: c.basePlausibility,
+      })),
+      ...heuristicCandidates,
+    ];
+
     const accepted: DistractorCandidate[] = [];
-    const rejected: Array<{ candidateId: string; latex: string; strategy: string; reason: string }> = [];
+    const rejected: Array<{ candidateId: string; latex: string; strategy: string; reason: string }> =
+      relationalResult.rejectedRules.map((rej) => ({
+        candidateId: `rel-${rej.ruleId}`,
+        latex: '',
+        strategy: 'relational_rule',
+        reason: rej.errorCode ? `${rej.errorCode}: ${rej.reason}` : rej.reason,
+      }));
     const seenNorm = new Set([MathValidator.normalizeString(canonicalCorrect)]);
 
     const recentStrategies = QuestionRandomiser.sessionTracker.recentStrategies;
@@ -1604,7 +1638,8 @@ export function buildExerciseItem(
   rec: FormulaRecord,
   mode: PracticeMode | string,
   isRetry = false,
-  preferredFractionFormat?: FractionalBlankFormat | null
+  preferredFractionFormat?: FractionalBlankFormat | null,
+  relationalPackages?: RelationalChapterPackage[]
 ): ExerciseItem {
   const maskedRel = buildMaskedRelationDisplay(rec);
 
@@ -1709,6 +1744,7 @@ export function buildExerciseItem(
     const gen = FormulaDistractorEngine.generateDistractorsForRecord(rec, {
       mode: 'recognition',
       count: 4,
+      relationalPackages,
     });
     const distPool = gen.selectedDistractors;
 
@@ -1898,6 +1934,7 @@ export function buildExerciseItem(
           mode: 'transformation',
           targetAnswer: targetLatex,
           count: 3,
+          relationalPackages,
         }
       );
       distCands = gen.selectedDistractors;
@@ -1967,9 +2004,10 @@ export function buildExerciseItem(
     mode: 'recognition',
     targetAnswer: rec.latex,
     count: 3,
+    relationalPackages,
   });
   if (gen.selectedDistractors.length === 0) {
-    return buildExerciseItem(rec, 'complete_rhs', isRetry, preferredFractionFormat);
+    return buildExerciseItem(rec, 'complete_rhs', isRetry, preferredFractionFormat, relationalPackages);
   }
   const shuffled = QuestionRandomiser.buildShuffledOptions(rec.latex, gen.selectedDistractors, rec.id);
   return {
@@ -1995,10 +2033,11 @@ export function buildGroundedQuestionFromRecord(
   rec: FormulaRecord,
   mode: PracticeMode | string,
   idx: number,
-  difficulty: string
+  difficulty: string,
+  relationalPackages?: RelationalChapterPackage[]
 ): CustomTestQuestion {
   const effectiveMode = mode === 'complete_rhs' ? 'reverse_recall' : mode;
-  const ex = buildExerciseItem(rec, effectiveMode, false);
+  const ex = buildExerciseItem(rec, effectiveMode, false, undefined, relationalPackages);
   return {
     questionId: `q-${rec.id}-${effectiveMode}-${idx}`,
     questionType: ex.mode,

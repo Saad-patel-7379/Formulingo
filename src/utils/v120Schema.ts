@@ -7,6 +7,7 @@
  */
 
 export const SUPPORTED_V120_SCHEMA_VERSION = '1.2.0' as const;
+export const SUPPORTED_FPG_GRAMMAR_VERSION = '1.1' as const;
 
 export const V120_WORKSHEET_ORDER = [
   'README',

@@ -1,0 +1,619 @@
+{
+  "spec_version": "1.1",
+  "schema_version": "1.2.0",
+  "description": "Authoritative machine-readable conformance test suite for FPG-1.1 (Formulingo Predicate Grammar v1.1), shared by Formulingo TypeScript and the Python database validator.",
+  "constants": {
+    "comparison_epsilon": 1e-9,
+    "integer_epsilon": 1e-9,
+    "trig_singularity_epsilon": 1e-12,
+    "modulo_semantics": "euclidean"
+  },
+  "parse_cases": [
+    {
+      "id": "p01_fpg10_regression_basic_ineq",
+      "category": "fpg10_regression",
+      "expression": "a != 0",
+      "expect_valid": true,
+      "expect_identifiers": ["a"],
+      "expect_trig_fns": []
+    },
+    {
+      "id": "p02_fpg10_regression_compound_in_set",
+      "category": "fpg10_regression",
+      "expression": "in_set(n, INT) && n >= 0 && b^2 - 4*a*c >= 0",
+      "expect_valid": true,
+      "expect_identifiers": ["n", "b", "a", "c"],
+      "expect_trig_fns": []
+    },
+    {
+      "id": "p03_fpg10_regression_not_and_or",
+      "category": "fpg10_regression",
+      "expression": "!(a == 0) && (x > 0 || y <= -2.5)",
+      "expect_valid": true,
+      "expect_identifiers": ["a", "x", "y"],
+      "expect_trig_fns": []
+    },
+    {
+      "id": "p04_trig_sin_basic",
+      "category": "trig",
+      "expression": "sin(x) > 0",
+      "expect_valid": true,
+      "expect_identifiers": ["x"],
+      "expect_trig_fns": ["sin"]
+    },
+    {
+      "id": "p05_trig_cos_neq_zero",
+      "category": "trig",
+      "expression": "cos(theta) != 0",
+      "expect_valid": true,
+      "expect_identifiers": ["theta"],
+      "expect_trig_fns": ["cos"]
+    },
+    {
+      "id": "p06_trig_tan_identity_guarded",
+      "category": "trig",
+      "expression": "cos(theta) != 0 && tan(theta) >= 0",
+      "expect_valid": true,
+      "expect_identifiers": ["theta"],
+      "expect_trig_fns": ["cos", "tan"]
+    },
+    {
+      "id": "p07_trig_nested_and_power",
+      "category": "trig",
+      "expression": "sin(x)^2 + cos(x)^2 == 1 && sin(cos(x)) <= 1",
+      "expect_valid": true,
+      "expect_identifiers": ["x"],
+      "expect_trig_fns": ["sin", "cos", "cos", "sin"]
+    },
+    {
+      "id": "p08_trig_linear_arg",
+      "category": "trig",
+      "expression": "tan(2 * x + 1) != 0",
+      "expect_valid": true,
+      "expect_identifiers": ["x"],
+      "expect_trig_fns": ["tan"]
+    },
+    {
+      "id": "p09_trig_zero_args_invalid",
+      "category": "trig_invalid",
+      "expression": "sin() > 0",
+      "expect_valid": false,
+      "expect_error_code": "FPG_INVALID_ARITY"
+    },
+    {
+      "id": "p10_trig_two_args_invalid",
+      "category": "trig_invalid",
+      "expression": "cos(x, y) == 1",
+      "expect_valid": false,
+      "expect_error_code": "FPG_INVALID_ARITY"
+    },
+    {
+      "id": "p11_trig_boolean_arg_invalid",
+      "category": "trig_invalid",
+      "expression": "sin(x > 0) == 1",
+      "expect_valid": false,
+      "expect_error_code": "FPG_UNBALANCED_PARENS"
+    },
+    {
+      "id": "p12_trig_uppercase_unknown",
+      "category": "trig_invalid",
+      "expression": "SIN(x) > 0",
+      "expect_valid": false,
+      "expect_error_code": "FPG_UNKNOWN_FUNCTION"
+    },
+    {
+      "id": "p13_unknown_fn_sec",
+      "category": "unknown_function",
+      "expression": "sec(x) > 0",
+      "expect_valid": false,
+      "expect_error_code": "FPG_UNKNOWN_FUNCTION"
+    },
+    {
+      "id": "p14_unknown_fn_eval",
+      "category": "unknown_function",
+      "expression": "eval(x) != 0",
+      "expect_valid": false,
+      "expect_error_code": "FPG_UNKNOWN_FUNCTION"
+    },
+    {
+      "id": "p15_unknown_fn_is_real",
+      "category": "unknown_function",
+      "expression": "is_real(a) && a != 0",
+      "expect_valid": false,
+      "expect_error_code": "FPG_UNKNOWN_FUNCTION"
+    },
+    {
+      "id": "p16_modulo_parity_even",
+      "category": "modulo",
+      "expression": "in_set(n, INT) && n % 2 == 0",
+      "expect_valid": true,
+      "expect_identifiers": ["n"],
+      "expect_trig_fns": []
+    },
+    {
+      "id": "p17_modulo_grouped_arith_lhs",
+      "category": "modulo",
+      "expression": "(n + 1) % 2 == 0",
+      "expect_valid": true,
+      "expect_identifiers": ["n"],
+      "expect_trig_fns": []
+    },
+    {
+      "id": "p18_modulo_in_set_target",
+      "category": "modulo",
+      "expression": "in_set(n % 2, INT) && (a + b) % c != 0",
+      "expect_valid": true,
+      "expect_identifiers": ["n", "a", "b", "c"],
+      "expect_trig_fns": []
+    },
+    {
+      "id": "p19_modulo_missing_rhs_invalid",
+      "category": "modulo_invalid",
+      "expression": "n % == 0",
+      "expect_valid": false,
+      "expect_error_code": "FPG_SYNTAX_ERROR"
+    },
+    {
+      "id": "p20_prime_single_subscript",
+      "category": "prime_notation",
+      "expression": "a'_n != 0",
+      "expect_valid": true,
+      "expect_identifiers": ["a'_n"],
+      "expect_trig_fns": []
+    },
+    {
+      "id": "p21_prime_double_and_trailing",
+      "category": "prime_notation",
+      "expression": "a''_n + a'_n > 0 && a_n' >= 0 && x'_12 != y'",
+      "expect_valid": true,
+      "expect_identifiers": ["a''_n", "a'_n", "a_n'", "x'_12", "y'"],
+      "expect_trig_fns": []
+    },
+    {
+      "id": "p22_prime_in_set_and_trig",
+      "category": "prime_notation",
+      "expression": "in_set(a'_n, REAL) && sin(theta') >= 0",
+      "expect_valid": true,
+      "expect_identifiers": ["a'_n", "theta'"],
+      "expect_trig_fns": ["sin"]
+    },
+    {
+      "id": "p23_prime_quoted_string_rejected",
+      "category": "prime_invalid",
+      "expression": "'a' == 0",
+      "expect_valid": false,
+      "expect_error_code": "FPG_LEX_ERROR"
+    },
+    {
+      "id": "p24_prime_quoted_set_rejected",
+      "category": "prime_invalid",
+      "expression": "in_set(a, 'REAL')",
+      "expect_valid": false,
+      "expect_error_code": "FPG_LEX_ERROR"
+    },
+    {
+      "id": "p25_prime_implicit_mul_rejected",
+      "category": "prime_invalid",
+      "expression": "a'b == 0",
+      "expect_valid": false,
+      "expect_error_code": "FPG_SYNTAX_ERROR"
+    },
+    {
+      "id": "p26_disallowed_single_equals",
+      "category": "fpg10_invalid",
+      "expression": "a = 0",
+      "expect_valid": false,
+      "expect_error_code": "FPG_DISALLOWED_OPERATOR"
+    },
+    {
+      "id": "p27_disallowed_english_and",
+      "category": "fpg10_invalid",
+      "expression": "a > 0 and b > 0",
+      "expect_valid": false,
+      "expect_error_code": "FPG_DISALLOWED_OPERATOR"
+    },
+    {
+      "id": "p28_chained_comparison_rejected",
+      "category": "fpg10_invalid",
+      "expression": "0 < x < 1",
+      "expect_valid": false,
+      "expect_error_code": "FPG_SYNTAX_ERROR"
+    }
+  ],
+  "arith_eval_cases": [
+    {
+      "id": "a01_mod_precedence_add",
+      "category": "modulo_precedence",
+      "expression": "1 + 7 % 4",
+      "variables": {},
+      "expect_ok": true,
+      "expect_value": 4,
+      "tolerance": 1e-12
+    },
+    {
+      "id": "a02_mod_precedence_div_left_assoc",
+      "category": "modulo_precedence",
+      "expression": "20 / 4 % 3",
+      "variables": {},
+      "expect_ok": true,
+      "expect_value": 2,
+      "tolerance": 1e-12
+    },
+    {
+      "id": "a03_mod_precedence_mul_left_assoc",
+      "category": "modulo_precedence",
+      "expression": "10 % 4 * 2",
+      "variables": {},
+      "expect_ok": true,
+      "expect_value": 4,
+      "tolerance": 1e-12
+    },
+    {
+      "id": "a04_mod_left_assoc_chained",
+      "category": "modulo_precedence",
+      "expression": "10 % 6 % 3",
+      "variables": {},
+      "expect_ok": true,
+      "expect_value": 1,
+      "tolerance": 1e-12
+    },
+    {
+      "id": "a05_mod_precedence_pow",
+      "category": "modulo_precedence",
+      "expression": "2^3 % 5",
+      "variables": {},
+      "expect_ok": true,
+      "expect_value": 3,
+      "tolerance": 1e-12
+    },
+    {
+      "id": "a06_mod_euclidean_neg_dividend",
+      "category": "modulo_euclidean",
+      "expression": "(-7) % 3",
+      "variables": {},
+      "expect_ok": true,
+      "expect_value": 2,
+      "tolerance": 1e-12
+    },
+    {
+      "id": "a07_mod_euclidean_neg_divisor",
+      "category": "modulo_euclidean",
+      "expression": "7 % (-3)",
+      "variables": {},
+      "expect_ok": true,
+      "expect_value": 1,
+      "tolerance": 1e-12
+    },
+    {
+      "id": "a08_mod_euclidean_both_negative",
+      "category": "modulo_euclidean",
+      "expression": "(-7) % (-3)",
+      "variables": {},
+      "expect_ok": true,
+      "expect_value": 2,
+      "tolerance": 1e-12
+    },
+    {
+      "id": "a09_mod_by_zero_rejected",
+      "category": "modulo_error",
+      "expression": "5 % 0",
+      "variables": {},
+      "expect_ok": false,
+      "expect_error_code": "FPG_MODULO_BY_ZERO"
+    },
+    {
+      "id": "a10_trig_sin_deg_30",
+      "category": "trig_deg",
+      "expression": "sin(theta)",
+      "variables": { "theta": 30 },
+      "variable_units": { "theta": "deg" },
+      "expect_ok": true,
+      "expect_value": 0.5,
+      "tolerance": 1e-12
+    },
+    {
+      "id": "a11_trig_cos_deg_60",
+      "category": "trig_deg",
+      "expression": "cos(theta)",
+      "variables": { "theta": 60 },
+      "variable_units": { "theta": "deg" },
+      "expect_ok": true,
+      "expect_value": 0.5,
+      "tolerance": 1e-12
+    },
+    {
+      "id": "a12_trig_tan_deg_45",
+      "category": "trig_deg",
+      "expression": "tan(theta)",
+      "variables": { "theta": 45 },
+      "variable_units": { "theta": "deg" },
+      "expect_ok": true,
+      "expect_value": 1,
+      "tolerance": 1e-12
+    },
+    {
+      "id": "a13_trig_sin_rad_pi_over_2",
+      "category": "trig_rad",
+      "expression": "sin(pi / 2)",
+      "variables": {},
+      "angle_unit": "rad",
+      "expect_ok": true,
+      "expect_value": 1,
+      "tolerance": 1e-12
+    },
+    {
+      "id": "a14_trig_cos_rad_pi",
+      "category": "trig_rad",
+      "expression": "cos(pi)",
+      "variables": {},
+      "angle_unit": "rad",
+      "expect_ok": true,
+      "expect_value": -1,
+      "tolerance": 1e-12
+    },
+    {
+      "id": "a15_trig_tan_deg_90_singularity",
+      "category": "trig_singularity",
+      "expression": "tan(theta)",
+      "variables": { "theta": 90 },
+      "variable_units": { "theta": "deg" },
+      "expect_ok": false,
+      "expect_error_code": "FPG_TRIG_SINGULARITY"
+    },
+    {
+      "id": "a16_trig_tan_deg_neg90_singularity",
+      "category": "trig_singularity",
+      "expression": "tan(theta)",
+      "variables": { "theta": -90 },
+      "variable_units": { "theta": "deg" },
+      "expect_ok": false,
+      "expect_error_code": "FPG_TRIG_SINGULARITY"
+    },
+    {
+      "id": "a17_trig_tan_rad_pi_over_2_singularity",
+      "category": "trig_singularity",
+      "expression": "tan(pi / 2)",
+      "variables": {},
+      "angle_unit": "rad",
+      "expect_ok": false,
+      "expect_error_code": "FPG_TRIG_SINGULARITY"
+    },
+    {
+      "id": "a18_trig_ambiguous_unit_rejected",
+      "category": "trig_units",
+      "expression": "sin(x)",
+      "variables": { "x": 30 },
+      "expect_ok": false,
+      "expect_error_code": "FPG_AMBIGUOUS_ANGLE_UNIT"
+    },
+    {
+      "id": "a19_trig_conflicting_units_rejected",
+      "category": "trig_units",
+      "expression": "sin(alpha + beta)",
+      "variables": { "alpha": 30, "beta": 1 },
+      "variable_units": { "alpha": "deg", "beta": "rad" },
+      "expect_ok": false,
+      "expect_error_code": "FPG_CONFLICTING_ANGLE_UNITS"
+    },
+    {
+      "id": "a20_div_by_zero_rejected",
+      "category": "arith_error",
+      "expression": "10 / (x - x)",
+      "variables": { "x": 3 },
+      "expect_ok": false,
+      "expect_error_code": "FPG_DIVISION_BY_ZERO"
+    },
+    {
+      "id": "a21_non_finite_overflow_rejected",
+      "category": "arith_error",
+      "expression": "10^1000",
+      "variables": {},
+      "expect_ok": false,
+      "expect_error_code": "FPG_NON_FINITE_RESULT"
+    },
+    {
+      "id": "a22_non_finite_complex_power_rejected",
+      "category": "arith_error",
+      "expression": "(-1)^0.5",
+      "variables": {},
+      "expect_ok": false,
+      "expect_error_code": "FPG_NON_FINITE_RESULT"
+    }
+  ],
+  "bool_eval_cases": [
+    {
+      "id": "b01_parity_odd_positive",
+      "category": "modulo",
+      "expression": "in_set(n, INT) && n % 2 == 1",
+      "variables": { "n": 5 },
+      "expect_ok": true,
+      "expect_value": true
+    },
+    {
+      "id": "b02_parity_odd_negative",
+      "category": "modulo",
+      "expression": "in_set(n, INT) && n % 2 == 1",
+      "variables": { "n": -3 },
+      "expect_ok": true,
+      "expect_value": true
+    },
+    {
+      "id": "b03_parity_even_negative",
+      "category": "modulo",
+      "expression": "in_set(n, INT) && n % 2 == 0",
+      "variables": { "n": -4 },
+      "expect_ok": true,
+      "expect_value": true
+    },
+    {
+      "id": "b04_parity_shifted_grouped",
+      "category": "modulo",
+      "expression": "(n + 1) % 2 == 0",
+      "variables": { "n": 3 },
+      "expect_ok": true,
+      "expect_value": true
+    },
+    {
+      "id": "b05_trig_pythagorean_identity_rad",
+      "category": "trig",
+      "expression": "sin(x)^2 + cos(x)^2 == 1",
+      "variables": { "x": 1.2345 },
+      "variable_units": { "x": "rad" },
+      "expect_ok": true,
+      "expect_value": true
+    },
+    {
+      "id": "b06_trig_pythagorean_identity_deg",
+      "category": "trig",
+      "expression": "sin(theta)^2 + cos(theta)^2 == 1",
+      "variables": { "theta": 37 },
+      "variable_units": { "theta": "deg" },
+      "expect_ok": true,
+      "expect_value": true
+    },
+    {
+      "id": "b07_trig_short_circuit_guards_tan_singularity",
+      "category": "trig_short_circuit",
+      "expression": "cos(theta) != 0 && tan(theta) > 0",
+      "variables": { "theta": 90 },
+      "variable_units": { "theta": "deg" },
+      "expect_ok": true,
+      "expect_value": false
+    },
+    {
+      "id": "b08_div_short_circuit_guards_div_zero",
+      "category": "short_circuit",
+      "expression": "a != 0 && b / a > 1",
+      "variables": { "a": 0, "b": 5 },
+      "expect_ok": true,
+      "expect_value": false
+    },
+    {
+      "id": "b09_trig_nested_composition_rad",
+      "category": "trig_nested",
+      "expression": "sin(cos(x)) > 0",
+      "variables": { "x": 0 },
+      "angle_unit": "rad",
+      "expect_ok": true,
+      "expect_value": true
+    },
+    {
+      "id": "b10_prime_notation_constraint_true",
+      "category": "prime_notation",
+      "expression": "in_set(a'_n, REAL) && a'_n != 0 && a''_n == 2 * a'_n",
+      "variables": { "a'_n": 3, "a''_n": 6 },
+      "expect_ok": true,
+      "expect_value": true
+    },
+    {
+      "id": "b11_prime_notation_constraint_false",
+      "category": "prime_notation",
+      "expression": "a'_n != 0",
+      "variables": { "a'_n": 0 },
+      "expect_ok": true,
+      "expect_value": false
+    },
+    {
+      "id": "b12_in_set_nat_positive_only",
+      "category": "in_set",
+      "expression": "in_set(n, NAT)",
+      "variables": { "n": 0 },
+      "expect_ok": true,
+      "expect_value": false
+    },
+    {
+      "id": "b13_in_set_nat_one_true",
+      "category": "in_set",
+      "expression": "in_set(n, NAT)",
+      "variables": { "n": 1 },
+      "expect_ok": true,
+      "expect_value": true
+    },
+    {
+      "id": "b14_modulo_by_zero_in_predicate",
+      "category": "modulo_error",
+      "expression": "n % k == 0",
+      "variables": { "n": 4, "k": 0 },
+      "expect_ok": false,
+      "expect_error_code": "FPG_MODULO_BY_ZERO"
+    },
+    {
+      "id": "b15_ambiguous_angle_unit_in_predicate",
+      "category": "trig_units",
+      "expression": "sin(theta) > 0",
+      "variables": { "theta": 45 },
+      "expect_ok": false,
+      "expect_error_code": "FPG_AMBIGUOUS_ANGLE_UNIT"
+    },
+    {
+      "id": "b16_non_angle_unit_rejected_in_trig",
+      "category": "trig_units",
+      "expression": "cos(t) > 0",
+      "variables": { "t": 1 },
+      "variable_units": { "t": "seconds" },
+      "expect_ok": false,
+      "expect_error_code": "FPG_AMBIGUOUS_ANGLE_UNIT"
+    }
+  ],
+  "symbol_normalization_cases": [
+    { "id": "s01_brace_prime_sub", "raw_latex": "a'_{n}", "expect_fpg_ident": "a'_n" },
+    { "id": "s02_latex_prime_macro", "raw_latex": "a^{\\prime}_n", "expect_fpg_ident": "a'_n" },
+    { "id": "s03_latex_double_prime", "raw_latex": "a^{\\prime\\prime}_{n}", "expect_fpg_ident": "a''_n" },
+    { "id": "s04_unicode_prime", "raw_latex": "a′_n", "expect_fpg_ident": "a'_n" },
+    { "id": "s05_greek_theta", "raw_latex": "\\theta", "expect_fpg_ident": "theta" },
+    { "id": "s06_subscript_braces", "raw_latex": "x_{12}", "expect_fpg_ident": "x_12" }
+  ],
+  "relational_integration_cases": [
+    {
+      "id": "r01_trig_deg_constraint_and_guard_pass",
+      "description": "Degree-annotated angle satisfies cos(theta) != 0 and tan(theta) > 0 at theta = 45 deg",
+      "variables": [{ "symbol_latex": "\\theta", "units": "deg", "domain": "REAL" }],
+      "constraints": [
+        { "constraint_id": "CST_TRIG_1", "machine_expression": "cos(theta) != 0", "severity": "hard" }
+      ],
+      "distractor_rule": {
+        "distractor_rule_id": "DR_TRIG_1",
+        "constraint_guard_expr": "cos(theta) != 0 && tan(theta) > 0"
+      },
+      "bindings": { "theta": 45 },
+      "expect_constraints_satisfied": true,
+      "expect_guard_ok": true,
+      "expect_guard_value": true
+    },
+    {
+      "id": "r02_trig_deg_constraint_fails_at_singularity",
+      "description": "Degree-annotated angle fails cos(theta) != 0 at theta = 90 deg and guard short-circuits cleanly to false",
+      "variables": [{ "symbol_latex": "\\theta", "units": "deg", "domain": "REAL" }],
+      "constraints": [
+        { "constraint_id": "CST_TRIG_1", "machine_expression": "cos(theta) != 0", "severity": "hard" }
+      ],
+      "distractor_rule": {
+        "distractor_rule_id": "DR_TRIG_1",
+        "constraint_guard_expr": "cos(theta) != 0 && tan(theta) > 0"
+      },
+      "bindings": { "theta": 90 },
+      "expect_constraints_satisfied": false,
+      "expect_guard_ok": true,
+      "expect_guard_value": false
+    },
+    {
+      "id": "r03_modulo_prime_combined_pass",
+      "description": "Prime-notated variable a'_n and modulo parity constraint evaluate together cleanly",
+      "variables": [
+        { "symbol_latex": "a'_{n}", "units": "dimensionless", "domain": "REAL" },
+        { "symbol_latex": "n", "units": "dimensionless", "domain": "INT" }
+      ],
+      "constraints": [
+        { "constraint_id": "CST_PRIME_1", "machine_expression": "a'_n != 0 && in_set(n, INT)", "severity": "hard" }
+      ],
+      "distractor_rule": {
+        "distractor_rule_id": "DR_MOD_1",
+        "constraint_guard_expr": "n % 2 == 1 && a'_n > 0"
+      },
+      "bindings": { "a'_n": 2.5, "n": 3 },
+      "expect_constraints_satisfied": true,
+      "expect_guard_ok": true,
+      "expect_guard_value": true
+    }
+  ]
+}

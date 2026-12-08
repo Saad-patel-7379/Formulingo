@@ -73,6 +73,7 @@ import {
   deleteDriveFileById,
   deleteFormulaFromCanonicalDb,
   downloadDriveFileAsArrayBuffer,
+  ensureGoogleAccessToken,
   fetchAuditLogsAndSnapshots,
   fetchPublishedRelationalPackagesFromCloud,
   fetchUserFormulaProgressFromCloud,
@@ -97,8 +98,12 @@ import {
   mergeCloudFormulasWithBaseCatalog,
   mergeCloudProgressIntoFormulas,
 } from './utils/cloudSyncHelpers';
-import { computeV120CommitPlan } from './utils/v120WorkbookImporter';
-import type { RelationalChapterPackage, V120ParsedWorkbook } from './utils/v120Schema';
+import type { NormalizedWorkbook } from './utils/normalizedWorkbook';
+import type { RelationalChapterPackage } from './utils/v120Schema';
+import {
+  type UnifiedImportResult,
+  importNormalizedWorkbook,
+} from './utils/v120SelectionEngine';
 import {
   ACTIVE_RECALL_MODES,
   RECOGNITION_MODES,
@@ -651,7 +656,7 @@ export function App() {
         forcedMode
       );
       const queue = nonRepeatingPairs.map(({ rec, mode }) =>
-        buildExerciseItem(rec, mode, false)
+        buildExerciseItem(rec, mode, false, undefined, relationalPackages)
       );
 
       const newSession: ActiveLessonSession = {
@@ -674,7 +679,7 @@ export function App() {
       setCurrentLesson(newSession);
       saveActiveLessonToStorage(newSession);
     },
-    [saveActiveLessonToStorage, showToast]
+    [relationalPackages, saveActiveLessonToStorage, showToast]
   );
 
   const startDailyAdaptiveSession = useCallback(() => {
@@ -832,7 +837,15 @@ export function App() {
       if (nextQueue.length < 10) {
         const retryMode: PracticeMode =
           item.mode === 'recognition' ? 'fill_blank' : 'recognition';
-        nextQueue.push(buildExerciseItem({ ...item.rec, mastery: updatedMastery }, retryMode, true));
+        nextQueue.push(
+          buildExerciseItem(
+            { ...item.rec, mastery: updatedMastery },
+            retryMode,
+            true,
+            undefined,
+            relationalPackages
+          )
+        );
       }
     }
 
@@ -859,7 +872,7 @@ export function App() {
 
     setCurrentLesson(updatedLesson);
     saveActiveLessonToStorage(updatedLesson);
-  }, [currentLesson, saveActiveLessonToStorage, showToast]);
+  }, [currentLesson, relationalPackages, saveActiveLessonToStorage, showToast]);
 
   const handleAdvanceExercise = useCallback(() => {
     if (!currentLesson) return;
@@ -1408,102 +1421,128 @@ export function App() {
     [formulas, completedBatchKeys, isAdmin, appendLocalAuditLog, showToast]
   );
 
-  // Formulingo v1.2.0 Relational Workbook Commit Handler (Staged, Recoverable, FSRS-Safe)
+  // Unified Formulingo v1.2.0 Relational Import Commit Handler (Local + Google Drive / Sheets)
+  // Both import sources flow through the exact same `importNormalizedWorkbook` orchestrator.
   const handleCommitV120RelationalImport = useCallback(
-    async (parsed: V120ParsedWorkbook) => {
-      if (!parsed.validation.canPublishToProduction) {
-        showToast(
-          `Blocked: workbook status is ${parsed.validation.status}. Fix blocking errors or replace sample_only rows first.`,
-          '🚫'
-        );
-        return;
-      }
-
-      const plan = computeV120CommitPlan(
-        parsed,
-        formulas,
-        relationalPackages,
-        Date.now(),
-        userEmail || undefined
-      );
-
-      if (completedBatchKeys.has(plan.chapterPackage.idempotencyKey)) {
-        showToast('This exact v1.2.0 chapter package was already published (Idempotent guard).', '🛡️');
-        return;
-      }
-
-      // Apply locally first while preserving all existing chapters & FSRS mastery
-      setFormulas(plan.nextFormulas);
-      setRelationalPackages((prev) => {
-        const filtered = prev.filter((p) => p.chapterId !== plan.chapterPackage.chapterId);
-        const next = [plan.chapterPackage, ...filtered];
-        storage.saveSync('relational_chapter_packages', next);
-        return next;
-      });
-
-      setCompletedBatchKeys((prev) => {
-        const next = new Set(prev);
-        next.add(plan.chapterPackage.idempotencyKey);
-        storage.saveSync('completed_batch_keys', Array.from(next));
-        return next;
-      });
-
-      appendLocalAuditLog(
-        'import',
-        plan.chapterPackage.chapterId,
-        `v${plan.chapterPackage.schemaVersion} Relational Import (${plan.chapterPackage.chapterName}): +${plan.addedCount} new, ${plan.updatedCount} updated, ${plan.unchangedCount} unchanged, ${plan.conflictCount} conflicts`,
-        { filename: parsed.filename, chapterId: plan.chapterPackage.chapterId },
-        {
-          addedCount: plan.addedCount,
-          updatedCount: plan.updatedCount,
-          unchangedCount: plan.unchangedCount,
-          conflictCount: plan.conflictCount,
-          entityCounts: plan.chapterPackage.entityCounts,
-        }
-      );
-
+    async (
+      workbook: NormalizedWorkbook,
+      selectedFormulaIds: string[]
+    ): Promise<UnifiedImportResult | null> => {
+      let alreadyPublished = false;
       let cloudPublished = false;
       let cloudErrMsg = '';
-      if (isAdmin) {
-        try {
-          // Pre-import recoverable snapshot before staged cloud publish
-          await createDatabaseSnapshot(
-            formulas,
-            `Pre-v1.2.0 Import: ${plan.chapterPackage.chapterName} (${plan.chapterPackage.chapterId})`,
-            'pre_v120_import'
-          ).catch(() => {});
 
-          await publishRelationalChapterPackageToCloud(
-            plan.chapterPackage,
-            plan.formulasToWriteCloud,
-            {
-              batchId: `v120-${Date.now()}`,
-              addedCount: plan.addedCount,
-              updatedCount: plan.updatedCount,
-              unchangedCount: plan.unchangedCount,
-              conflictCount: plan.conflictCount,
+      const result = await importNormalizedWorkbook(
+        workbook,
+        selectedFormulaIds,
+        formulas,
+        relationalPackages,
+        {
+          updatedByUid: userEmail || undefined,
+          nowMs: Date.now(),
+          onCommit: async (plan) => {
+            if (completedBatchKeys.has(plan.chapterPackage.idempotencyKey)) {
+              alreadyPublished = true;
+              showToast(
+                'This exact v1.2.0 chapter selection was already published (Idempotent guard).',
+                '🛡️'
+              );
+              return;
             }
-          );
-          cloudPublished = true;
-        } catch (err) {
-          cloudErrMsg = extractCloudErrorMessage(err);
-          console.error('Staged v1.2.0 cloud publish failed:', err);
+
+            // Apply locally first while preserving all existing chapters & FSRS mastery
+            setFormulas(plan.nextFormulas);
+            setRelationalPackages((prev) => {
+              const filtered = prev.filter((p) => p.chapterId !== plan.chapterPackage.chapterId);
+              const next = [plan.chapterPackage, ...filtered];
+              storage.saveSync('relational_chapter_packages', next);
+              return next;
+            });
+
+            setCompletedBatchKeys((prev) => {
+              const next = new Set(prev);
+              next.add(plan.chapterPackage.idempotencyKey);
+              storage.saveSync('completed_batch_keys', Array.from(next));
+              return next;
+            });
+
+            const sourceTag =
+              workbook.source.originFormat === 'google-sheets'
+                ? 'Google Sheets'
+                : workbook.source.type === 'google-drive'
+                ? `Google Drive (${workbook.source.originFormat.toUpperCase()})`
+                : `Local ${workbook.source.originFormat.toUpperCase()}`;
+
+            appendLocalAuditLog(
+              'import',
+              plan.chapterPackage.chapterId,
+              `v${plan.chapterPackage.schemaVersion} ${sourceTag} Import (${plan.chapterPackage.chapterName}): +${plan.addedCount} new, ${plan.updatedCount} updated, ${plan.unchangedCount} unchanged, ${plan.conflictCount} conflicts`,
+              {
+                filename: workbook.source.fileName,
+                sourceType: workbook.source.type,
+                originFormat: workbook.source.originFormat,
+                googleFileId: workbook.source.fileId || null,
+                chapterId: plan.chapterPackage.chapterId,
+                selectedCount: selectedFormulaIds.length,
+              },
+              {
+                addedCount: plan.addedCount,
+                updatedCount: plan.updatedCount,
+                unchangedCount: plan.unchangedCount,
+                conflictCount: plan.conflictCount,
+                entityCounts: plan.chapterPackage.entityCounts,
+              }
+            );
+
+            if (isAdmin) {
+              try {
+                // Pre-import recoverable snapshot before staged cloud publish
+                await createDatabaseSnapshot(
+                  formulas,
+                  `Pre-v1.2.0 Import (${sourceTag}): ${plan.chapterPackage.chapterName} (${plan.chapterPackage.chapterId})`,
+                  'pre_v120_import'
+                ).catch(() => {});
+
+                await publishRelationalChapterPackageToCloud(
+                  plan.chapterPackage,
+                  plan.formulasToWriteCloud,
+                  {
+                    batchId: `v120-${Date.now()}`,
+                    addedCount: plan.addedCount,
+                    updatedCount: plan.updatedCount,
+                    unchangedCount: plan.unchangedCount,
+                    conflictCount: plan.conflictCount,
+                  }
+                );
+                cloudPublished = true;
+              } catch (err) {
+                cloudErrMsg = extractCloudErrorMessage(err);
+                console.error('Staged v1.2.0 cloud publish failed:', err);
+              }
+            }
+          },
         }
+      );
+
+      if (alreadyPublished) {
+        return null;
       }
 
       if (cloudErrMsg) {
         showToast(
-          `Saved v1.2.0 chapter "${plan.chapterPackage.chapterName}" locally, but staged cloud publish failed: ${cloudErrMsg}`,
+          `Saved v1.2.0 chapter "${result.chapterName}" locally, but staged cloud publish failed: ${cloudErrMsg}`,
           '⚠️'
         );
       } else {
         showToast(
-          `Published v${plan.chapterPackage.schemaVersion} "${plan.chapterPackage.chapterName}": +${plan.addedCount} new, ${plan.updatedCount} updated, ${plan.unchangedCount} unchanged${
+          `Published v${result.schemaVersion} "${result.chapterName}" (${result.effectiveFormulaIds.length} formulas): +${result.addedCount} new, ${result.updatedCount} updated, ${result.unchangedCount} unchanged${
             cloudPublished ? ' • Staged & published to Cloud Firestore!' : ' (saved locally).'
           }`,
           cloudPublished ? '☁️' : '✅'
         );
       }
+
+      return result;
     },
     [formulas, relationalPackages, completedBatchKeys, isAdmin, userEmail, appendLocalAuditLog, showToast]
   );
@@ -1779,7 +1818,13 @@ export function App() {
                     qi.mode !== 'recognition' &&
                     String(qi.mathDisplay).includes(String(qi.expectedAnswer)));
                 if (needsFreshBuild) {
-                  return buildExerciseItem(rec, qi.mode || 'recognition', Boolean(qi.isRetry));
+                  return buildExerciseItem(
+                    rec,
+                    qi.mode || 'recognition',
+                    Boolean(qi.isRetry),
+                    undefined,
+                    relationalPackages
+                  );
                 }
                 const hasOpts = Array.isArray(qi.options) && qi.options.length > 0;
                 const interactionMode =
@@ -1945,7 +1990,8 @@ export function App() {
                 rec,
                 nextMode,
                 qIdx + 1,
-                oldQ.difficulty
+                oldQ.difficulty,
+                relationalPackages
               );
               const nextQs = [...draftTest.questions];
               nextQs[qIdx] = newQ;
@@ -2311,12 +2357,21 @@ export function App() {
                   const files = await listDriveFormulaFiles();
                   setDriveFiles(files);
                   setIsLoadingDrive(false);
-                  showToast('Connected to Google Drive!', '☁️');
+                  showToast('Connected to Google Drive & Sheets!', '☁️');
                 }
               } catch (err: any) {
                 setIsLoadingDrive(false);
                 showToast(`Google Drive sign-in error: ${err?.message || ''}`, '⚠️');
               }
+            }}
+            onEnsureGoogleDriveToken={async (forceRefresh?: boolean) => {
+              const res = await ensureGoogleAccessToken({ forceRefresh });
+              if (res.user?.email) {
+                setUserEmail(res.user.email);
+              }
+              setIsAdmin(res.isAdmin);
+              setHasDriveToken(Boolean(res.accessToken));
+              return res.accessToken;
             }}
             onRefreshDriveFiles={async () => {
               try {

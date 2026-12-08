@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import type {
   ChemistryBranch,
   ExcelPreviewRow,
@@ -17,17 +17,30 @@ import {
   computeImportIdempotencyKey,
   downloadExcelTemplateFile,
   evaluateMappedRowsForImport,
-  extractRawRecordsFromUniversalFile,
 } from '../utils/documentIngestor';
-import type { DriveFileSummary } from '../utils/firebaseService';
+import { type DriveFileSummary, invalidateAccessToken } from '../utils/firebaseService';
+import { openGoogleDrivePicker, parseGoogleDriveWorkbook } from '../utils/googleWorkspaceImporter';
 import { formatTextWithMath, renderMath } from '../utils/mathRenderer';
+import {
+  CSV_MIME,
+  GOOGLE_SHEETS_MIME,
+  ImportPipelineError,
+  type ImportPipelinePhase,
+  type NormalizedWorkbook,
+  XLS_MIME,
+  XLSX_MIME,
+  detectNormalizedWorkbookFormat,
+  extractFlatRecordsFromNormalizedWorkbook,
+  parseLocalWorkbook,
+} from '../utils/normalizedWorkbook';
 import type { RelationalChapterPackage, V120ParsedWorkbook } from '../utils/v120Schema';
+import type { UnifiedImportResult, V120SelectionResolution } from '../utils/v120SelectionEngine';
 import {
   type V120ImportDiffSummary,
-  detectWorkbookFormat,
   diffAndProjectV120Workbook,
-  parseAndValidateV120Workbook,
+  parseAndValidateNormalizedV120Workbook,
 } from '../utils/v120WorkbookImporter';
+import { UnifiedFormulaSelectionPanel } from './UnifiedFormulaSelectionPanel';
 
 interface HandbookStudioViewProps {
   activeSubject: SubjectId;
@@ -56,7 +69,10 @@ interface HandbookStudioViewProps {
     filename: string
   ) => Promise<void>;
   relationalPackages?: RelationalChapterPackage[];
-  onCommitV120RelationalImport?: (parsed: V120ParsedWorkbook) => Promise<void>;
+  onCommitV120RelationalImport?: (
+    workbook: NormalizedWorkbook,
+    selectedFormulaIds: string[]
+  ) => Promise<UnifiedImportResult | null>;
   onSaveMappingPreset: (name: string, format: 'xlsx' | 'csv' | 'json', mapping: ImportColumnMapping, defaults: ImportDefaults) => void;
   onExportBackupJson: () => void;
   onRestoreBackupFile: (file: File) => void;
@@ -65,6 +81,7 @@ interface HandbookStudioViewProps {
   onOpenFormulaEditor: (id: string) => void;
   onDeleteFormulaRecord: (id: string) => void;
   onConnectGoogleDrive: () => void;
+  onEnsureGoogleDriveToken?: (forceRefresh?: boolean) => Promise<string>;
   onRefreshDriveFiles: () => void;
   onBackupToGoogleDrive: (filename: string, existingFileId?: string) => Promise<void>;
   onImportFromGoogleDrive: (file: DriveFileSummary) => Promise<void>;
@@ -102,6 +119,7 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
   onOpenFormulaEditor,
   onDeleteFormulaRecord,
   onConnectGoogleDrive,
+  onEnsureGoogleDriveToken,
   onRefreshDriveFiles,
   onBackupToGoogleDrive,
   onImportFromGoogleDrive,
@@ -111,7 +129,7 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
   const [showDiagLogs, setShowDiagLogs] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState(25);
 
-  // Universal Importer State
+  // Universal Importer State (Legacy Flat + Unified v1.2.0 Relational)
   const [importFilename, setImportFilename] = useState('');
   const [importFormat, setImportFormat] = useState<'xlsx' | 'csv' | 'json'>('xlsx');
   const [rawHeaders, setRawHeaders] = useState<string[]>([]);
@@ -131,13 +149,27 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
   const [previewRows, setPreviewRows] = useState<ExcelPreviewRow[]>([]);
   const [presetNameInput, setPresetNameInput] = useState('');
   const [isCommittingImport, setIsCommittingImport] = useState(false);
-  const [importParseError, setImportParseError] = useState<string | null>(null);
 
-  // v1.2.0 Relational Workbook Preview State
-  const [v120Preview, setV120Preview] = useState<{
+  // Unified Import Pipeline State (Shared identically by Local File & Google Drive / Sheets)
+  const [importPhase, setImportPhase] = useState<ImportPipelinePhase>('idle');
+  const [importStatusMessage, setImportStatusMessage] = useState('');
+  const [importError, setImportError] = useState<ImportPipelineError | null>(null);
+  const [importCompletedSummary, setImportCompletedSummary] = useState<{
+    chapterName: string;
+    sourceLabel: string;
+    importedCount: number;
+    addedCount: number;
+    updatedCount: number;
+    unchangedCount: number;
+    prunedRelationshipCount: number;
+  } | null>(null);
+  const [v120Session, setV120Session] = useState<{
+    workbook: NormalizedWorkbook;
     parsed: V120ParsedWorkbook;
     diff: V120ImportDiffSummary;
   } | null>(null);
+  const [selectedFormulaIds, setSelectedFormulaIds] = useState<Set<string>>(new Set());
+  const lastRetryActionRef = useRef<(() => Promise<void>) | null>(null);
 
   // Google Drive Confirmation Modal State
   const [driveConfirmAction, setDriveConfirmAction] = useState<{
@@ -146,59 +178,336 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
     file?: DriveFileSummary;
   } | null>(null);
 
+  const normalizeImportError = (err: unknown, fallbackMessage: string): ImportPipelineError => {
+    if (err instanceof ImportPipelineError) return err;
+    const rawMsg = err instanceof Error ? err.message : String(err || fallbackMessage);
+    if (rawMsg === 'NEEDS_GOOGLE_AUTH' || /popup-closed-by-user|cancelled-popup-request/i.test(rawMsg)) {
+      return new ImportPipelineError(
+        'AUTH_REQUIRED',
+        'Google sign-in was cancelled or permissions were not granted.',
+        { recoveryHint: 'Click Retry and grant read-only access to Google Drive & Google Sheets.' }
+      );
+    }
+    if (/TOKEN_EXPIRED/i.test(rawMsg)) {
+      return new ImportPipelineError(
+        'TOKEN_EXPIRED',
+        'Your Google session token expired.',
+        { recoveryHint: 'Click Retry to refresh your Google authentication and continue.' }
+      );
+    }
+    return new ImportPipelineError('PARSE_ERROR', rawMsg || fallbackMessage);
+  };
+
+  /**
+   * SINGLE SHARED DOWNSTREAM ENTRYPOINT FOR BOTH LOCAL FILES AND GOOGLE DRIVE / SHEETS.
+   * Accepts any `NormalizedWorkbook` and routes it through identical format detection,
+   * schema validation, preview generation, and interactive formula selection.
+   */
+  const processNormalizedWorkbook = async (normalized: NormalizedWorkbook) => {
+    setImportCompletedSummary(null);
+    setImportError(null);
+    setImportPhase('validating');
+    setImportStatusMessage(`Validating "${normalized.source.fileName}" against Formulingo schema...`);
+
+    const detected = detectNormalizedWorkbookFormat(normalized);
+
+    if (
+      detected.format === 'v1.2.0_relational' ||
+      detected.format === 'unsupported_relational_version'
+    ) {
+      setPreviewRows([]);
+      setRawRecords([]);
+      setRawHeaders([]);
+      setImportPhase('loading_preview');
+      setImportStatusMessage(`Parsing relational tables & preparing formula selection preview...`);
+
+      const parsed = await parseAndValidateNormalizedV120Workbook(normalized);
+      const diff = diffAndProjectV120Workbook(parsed, formulas, relationalPackages);
+      const allIds = new Set(
+        parsed.dataset.Formulas.map((f) => f.formula_id).filter(Boolean)
+      );
+
+      setV120Session({ workbook: normalized, parsed, diff });
+      setSelectedFormulaIds(allIds);
+      setImportPhase('selecting_formulas');
+      setImportStatusMessage('');
+      return;
+    }
+
+    // Legacy flat workbook / CSV / JSON / flat Google Sheet path (100% preserved)
+    setV120Session(null);
+    setSelectedFormulaIds(new Set());
+    setImportPhase('loading_preview');
+    setImportStatusMessage(`Mapping flat spreadsheet columns from "${normalized.source.fileName}"...`);
+
+    const extracted = extractFlatRecordsFromNormalizedWorkbook(normalized);
+    setImportFilename(normalized.source.fileName);
+    setImportFormat(extracted.format);
+    setRawHeaders(extracted.headers);
+    setRawRecords(extracted.records);
+    const detectedMap = autoDetectColumnMapping(extracted.headers);
+    setColumnMapping(detectedMap);
+    const nextDefaults: ImportDefaults = {
+      ...importDefaults,
+      subject: activeSubject,
+      branch: activeChemistryBranch !== 'ALL' ? activeChemistryBranch : 'Physical Chemistry',
+      source:
+        normalized.source.originFormat === 'google-sheets'
+          ? `Google Sheets: ${normalized.source.fileName}`
+          : normalized.source.fileName,
+    };
+    setImportDefaults(nextDefaults);
+    const evaluated = evaluateMappedRowsForImport(
+      extracted.records,
+      detectedMap,
+      nextDefaults,
+      formulas,
+      commitMode
+    );
+    setPreviewRows(evaluated);
+    setImportPhase('selecting_formulas');
+    setImportStatusMessage('');
+  };
+
+  // Native Local Import Entrypoint (.xlsx, .xls, .csv, .json) -> parseLocalWorkbook -> shared pipeline
   const handleUniversalFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     e.target.value = '';
-    setImportParseError(null);
-    try {
-      const buf = await file.arrayBuffer();
-      const detected = detectWorkbookFormat(buf, file.name);
 
+    const runLocalImport = async () => {
+      setImportError(null);
+      setImportCompletedSummary(null);
+      setImportPhase('parsing');
+      setImportStatusMessage(`Reading local workbook "${file.name}"...`);
+      try {
+        const normalized = await parseLocalWorkbook(file);
+        await processNormalizedWorkbook(normalized);
+      } catch (err) {
+        const pipelineErr = normalizeImportError(
+          err,
+          `Unable to parse local file "${file.name}".`
+        );
+        setImportError(pipelineErr);
+        setImportPhase('failed');
+        setImportStatusMessage('');
+      }
+    };
+
+    lastRetryActionRef.current = runLocalImport;
+    await runLocalImport();
+  };
+
+  // Helper: Fetch any Drive file (native Google Sheet or Drive Excel/CSV/JSON) with 1x automatic token refresh on 401
+  const loadGoogleDriveFileIntoUnifiedPipeline = async (
+    fileId: string,
+    mimeType: string,
+    fileName: string,
+    initialAccessToken: string
+  ) => {
+    const attemptFetch = async (token: string): Promise<NormalizedWorkbook> => {
+      setImportPhase('retrieving_spreadsheet');
+      setImportStatusMessage(
+        mimeType === GOOGLE_SHEETS_MIME
+          ? `Retrieving Google Sheet "${fileName}" via Sheets API...`
+          : `Retrieving "${fileName}" from Google Drive...`
+      );
+      return parseGoogleDriveWorkbook(fileId, mimeType, token, { fileName });
+    };
+
+    try {
+      const normalized = await attemptFetch(initialAccessToken);
+      await processNormalizedWorkbook(normalized);
+    } catch (err) {
       if (
-        detected.format === 'v1.2.0_relational' ||
-        detected.format === 'unsupported_relational_version'
+        err instanceof ImportPipelineError &&
+        err.category === 'TOKEN_EXPIRED' &&
+        onEnsureGoogleDriveToken
       ) {
-        setPreviewRows([]);
-        setRawRecords([]);
-        setRawHeaders([]);
-        const parsed = await parseAndValidateV120Workbook(buf, file.name);
-        const diff = diffAndProjectV120Workbook(parsed, formulas, relationalPackages);
-        setV120Preview({ parsed, diff });
+        invalidateAccessToken();
+        setImportPhase('requesting_permission');
+        setImportStatusMessage('Refreshing expired Google authorization...');
+        const refreshedToken = await onEnsureGoogleDriveToken(true);
+        const normalized = await attemptFetch(refreshedToken);
+        await processNormalizedWorkbook(normalized);
+        return;
+      }
+      throw err;
+    }
+  };
+
+  // Official Google Drive / Google Sheets Import Entrypoint -> Picker -> Source Adapter -> shared pipeline
+  const handleStartGoogleDriveImport = async () => {
+    const runDrivePickerImport = async () => {
+      if (!onEnsureGoogleDriveToken) {
+        setImportError(
+          new ImportPipelineError(
+            'AUTH_REQUIRED',
+            'Google Workspace sign-in handler is not configured.'
+          )
+        );
+        setImportPhase('failed');
         return;
       }
 
-      // Legacy flat workbook / CSV / JSON path (100% preserved)
-      setV120Preview(null);
-      const extracted = await extractRawRecordsFromUniversalFile(buf, file.name);
-      setImportFilename(file.name);
-      setImportFormat(extracted.format);
-      setRawHeaders(extracted.headers);
-      setRawRecords(extracted.records);
-      const detectedMap = autoDetectColumnMapping(extracted.headers);
-      setColumnMapping(detectedMap);
-      const nextDefaults: ImportDefaults = {
-        ...importDefaults,
-        subject: activeSubject,
-        branch: activeChemistryBranch !== 'ALL' ? activeChemistryBranch : 'Physical Chemistry',
-        source: file.name,
-      };
-      setImportDefaults(nextDefaults);
-      const evaluated = evaluateMappedRowsForImport(
-        extracted.records,
-        detectedMap,
-        nextDefaults,
-        formulas,
-        commitMode
+      setImportError(null);
+      setImportCompletedSummary(null);
+
+      try {
+        setImportPhase('requesting_permission');
+        setImportStatusMessage('Verifying Google Drive & Sheets permissions...');
+        const accessToken = await onEnsureGoogleDriveToken(false);
+
+        setImportPhase('opening_picker');
+        setImportStatusMessage('Opening Google Drive Picker — select a Google Sheet or Excel workbook...');
+        const outcome = await openGoogleDrivePicker(accessToken);
+
+        if (outcome.action === 'cancelled') {
+          setImportPhase('idle');
+          setImportStatusMessage('');
+          return;
+        }
+
+        const picked = outcome.file;
+        lastRetryActionRef.current = async () => {
+          setImportError(null);
+          try {
+            setImportPhase('requesting_permission');
+            setImportStatusMessage('Verifying Google Drive & Sheets permissions...');
+            const retryToken = await onEnsureGoogleDriveToken(false);
+            await loadGoogleDriveFileIntoUnifiedPipeline(
+              picked.id,
+              picked.mimeType,
+              picked.name,
+              retryToken
+            );
+          } catch (retryErr) {
+            setImportError(
+              normalizeImportError(retryErr, `Failed to import "${picked.name}" from Google Drive.`)
+            );
+            setImportPhase('failed');
+            setImportStatusMessage('');
+          }
+        };
+
+        await loadGoogleDriveFileIntoUnifiedPipeline(
+          picked.id,
+          picked.mimeType,
+          picked.name,
+          accessToken
+        );
+      } catch (err) {
+        setImportError(
+          normalizeImportError(err, 'Unable to import workbook from Google Drive.')
+        );
+        setImportPhase('failed');
+        setImportStatusMessage('');
+      }
+    };
+
+    lastRetryActionRef.current = runDrivePickerImport;
+    await runDrivePickerImport();
+  };
+
+  // Drive file list item click: route Google Sheets / Excel / CSV through unified pipeline; preserve JSON backup & PDF
+  const handleLoadFromDriveListItem = async (df: DriveFileSummary) => {
+    const lowerName = df.name.toLowerCase();
+    const isSpreadsheetOrSheet =
+      df.mimeType === GOOGLE_SHEETS_MIME ||
+      df.mimeType === XLSX_MIME ||
+      df.mimeType === XLS_MIME ||
+      df.mimeType === CSV_MIME ||
+      lowerName.endsWith('.xlsx') ||
+      lowerName.endsWith('.xls') ||
+      lowerName.endsWith('.csv');
+
+    if (!isSpreadsheetOrSheet) {
+      await onImportFromGoogleDrive(df);
+      return;
+    }
+
+    const runListFileImport = async () => {
+      if (!onEnsureGoogleDriveToken) return;
+      setImportError(null);
+      setImportCompletedSummary(null);
+      try {
+        setImportPhase('requesting_permission');
+        setImportStatusMessage('Checking Google Workspace session...');
+        const token = await onEnsureGoogleDriveToken(false);
+        await loadGoogleDriveFileIntoUnifiedPipeline(df.id, df.mimeType, df.name, token);
+      } catch (err) {
+        setImportError(
+          normalizeImportError(err, `Failed to import "${df.name}" from Google Drive.`)
+        );
+        setImportPhase('failed');
+        setImportStatusMessage('');
+      }
+    };
+
+    lastRetryActionRef.current = runListFileImport;
+    await runListFileImport();
+  };
+
+  // Shared v1.2.0 Confirmation Commit Handler (identical for Local & Google Drive / Sheets)
+  const handleConfirmUnifiedV120Import = async (resolution: V120SelectionResolution) => {
+    if (!v120Session || !onCommitV120RelationalImport) return;
+    setIsCommittingImport(true);
+    setImportError(null);
+    setImportPhase('importing');
+    setImportStatusMessage(
+      `Importing ${resolution.effectiveFormulaIds.length} selected formula(s) & relational tables...`
+    );
+
+    try {
+      const result = await onCommitV120RelationalImport(
+        v120Session.workbook,
+        resolution.userSelectedFormulaIds
       );
-      setPreviewRows(evaluated);
+      if (result) {
+        const sourceLabel =
+          result.source.originFormat === 'google-sheets'
+            ? 'Google Sheets'
+            : result.source.type === 'google-drive'
+            ? `Google Drive (${result.source.originFormat.toUpperCase()})`
+            : `Local ${result.source.originFormat.toUpperCase()}`;
+
+        setImportCompletedSummary({
+          chapterName: result.chapterName,
+          sourceLabel,
+          importedCount: result.effectiveFormulaIds.length,
+          addedCount: result.addedCount,
+          updatedCount: result.updatedCount,
+          unchangedCount: result.unchangedCount,
+          prunedRelationshipCount:
+            result.excludedFormulaRelationshipCount + result.excludedConceptRelationshipCount,
+        });
+        setV120Session(null);
+        setSelectedFormulaIds(new Set());
+        setImportPhase('completed');
+      } else {
+        setImportPhase('selecting_formulas');
+      }
+      setImportStatusMessage('');
     } catch (err) {
-      console.error('Universal file parse error:', err);
-      setImportParseError(
-        err instanceof Error ? err.message : 'Unable to parse selected workbook file.'
+      setImportError(
+        normalizeImportError(err, 'Failed to commit selected relational formulas.')
       );
+      setImportPhase('failed');
+      setImportStatusMessage('');
+    } finally {
+      setIsCommittingImport(false);
     }
   };
+
+  const isImportPipelineBusy =
+    importPhase === 'requesting_permission' ||
+    importPhase === 'opening_picker' ||
+    importPhase === 'retrieving_spreadsheet' ||
+    importPhase === 'parsing' ||
+    importPhase === 'validating' ||
+    importPhase === 'loading_preview' ||
+    importPhase === 'resolving_dependencies' ||
+    importPhase === 'importing';
 
   const recomputePreview = (
     nextMap: ImportColumnMapping,
@@ -366,19 +675,19 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
           </div>
         )}
 
-        {/* Universal Importer (.xlsx, .csv, .json) & Diagnostic Mode */}
+        {/* Universal Importer (Local Files + Google Sheets / Google Drive) & Diagnostic Mode */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-100">
           <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-black text-slate-800">
-                📊 Universal Data Importer (.xlsx, .csv, .json)
+                📊 Unified Formula Importer (Local &amp; Google Sheets)
               </span>
-              <span className="text-[10px] font-bold text-purple-700 bg-purple-50 px-1.5 py-0.5 rounded border border-purple-200">
-                Schema Mapper + Idempotent
+              <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded border border-indigo-200">
+                v1.2.0 + Legacy
               </span>
             </div>
             <p className="text-[11px] text-slate-500 font-medium">
-              Auto-detects Formulingo v1.2.0 multi-sheet relational workbooks (15 sheets / 14 tables) and legacy flat .xlsx / .csv / .json imports.
+              Import from local Excel/CSV/JSON files or directly from Google Drive &amp; native Google Sheets using one shared validation, preview, and formula selection pipeline.
               {relationalPackages.length > 0 && (
                 <span className="ml-1.5 font-extrabold text-emerald-700">
                   • {relationalPackages.length} v1.2.0 chapter package(s) active
@@ -386,33 +695,39 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
               )}
             </p>
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-              <button
-                id="downloadExcelTemplateBtn"
-                type="button"
-                onClick={downloadExcelTemplateFile}
-                className="btn-3d btn-outline text-xs py-1.5 px-3"
-              >
-                ⬇ .xlsx Template
-              </button>
               <label
                 htmlFor="excelUploadInput"
-                className="btn-3d btn-purple text-xs py-1.5 px-3 cursor-pointer"
+                className={`btn-3d btn-purple text-xs py-1.5 px-3 cursor-pointer ${
+                  isImportPipelineBusy ? 'opacity-60 pointer-events-none' : ''
+                }`}
               >
-                📊 Import .xlsx / .csv / .json
+                📂 Import Local File
               </label>
               <input
                 id="excelUploadInput"
                 type="file"
-                accept=".xlsx,.csv,.json"
+                accept=".xlsx,.xls,.csv,.json"
                 onChange={handleUniversalFileChange}
                 className="hidden"
               />
+              <button
+                id="googleDriveImportBtn"
+                type="button"
+                disabled={isImportPipelineBusy}
+                onClick={handleStartGoogleDriveImport}
+                className="btn-3d btn-blue text-xs py-1.5 px-3 disabled:opacity-60"
+              >
+                ☁️ Import from Google Drive
+              </button>
+              <button
+                id="downloadExcelTemplateBtn"
+                type="button"
+                onClick={downloadExcelTemplateFile}
+                className="btn-3d btn-outline text-xs py-1.5 px-2.5"
+              >
+                ⬇ .xlsx Template
+              </button>
             </div>
-            {importParseError && (
-              <div className="text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
-                {importParseError}
-              </div>
-            )}
           </div>
 
           <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
@@ -454,272 +769,138 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
           </div>
         </div>
 
-        {/* Formulingo v1.2.0 Relational Workbook Pre-Import Validation & Confirmation Panel */}
-        {v120Preview && (() => {
-          const { parsed, diff } = v120Preview;
-          const { validation, structure } = parsed;
-          const isDuplicateV120Batch = Boolean(
-            diff.idempotencyKey && completedBatchKeys.has(diff.idempotencyKey)
-          );
-          const statusStyle =
-            validation.status === 'PASS'
-              ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-              : validation.status === 'BLOCKED (SAMPLE)'
-              ? 'bg-amber-100 text-amber-900 border-amber-300'
-              : 'bg-rose-100 text-rose-900 border-rose-300';
-          const canCommit =
-            validation.canPublishToProduction &&
-            !isCommittingImport &&
-            !isDuplicateV120Batch &&
-            Boolean(onCommitV120RelationalImport);
-
-          const entitySummaryItems: Array<[string, number]> = [
-            ['Formulas', validation.entityCounts.Formulas],
-            ['Topics', validation.entityCounts.Topics],
-            ['Concepts', validation.entityCounts.Concepts],
-            ['Families', validation.entityCounts.FormulaFamilies],
-            ['AST Components', validation.entityCounts.FormulaComponents],
-            ['Constraints', validation.entityCounts.FormulaConstraints],
-            ['Variables', validation.entityCounts.Variables],
-            ['Formula Rels', validation.entityCounts.FormulaRelationships],
-            ['Concept Rels', validation.entityCounts.ConceptRelationships],
-            ['Keywords', validation.entityCounts.FormulaKeywords],
-            ['Distractor Rules', validation.entityCounts.DistractorRules],
-            ['Registry Refs', validation.entityCounts.ChapterRegistry],
-          ];
-
-          return (
-            <div
-              id="v120PreviewPanel"
-              className="p-4 rounded-2xl bg-slate-50 border-2 border-indigo-300 space-y-3"
+        {/* Active Import Pipeline Progress Banner */}
+        {isImportPipelineBusy && (
+          <div
+            id="unifiedImportProgressBanner"
+            className="p-3.5 rounded-2xl bg-indigo-50 border-2 border-indigo-200 flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <div className="flex items-center gap-2.5">
+              <span className="inline-block w-4 h-4 rounded-full border-2 border-indigo-600 border-t-transparent animate-spin shrink-0" />
+              <div>
+                <div className="font-black text-indigo-950 uppercase text-[10px] tracking-wider">
+                  {importPhase.replace(/_/g, ' ')}
+                </div>
+                <div className="font-bold text-indigo-800">
+                  {importStatusMessage || 'Processing workbook...'}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setImportPhase('idle');
+                setImportStatusMessage('');
+              }}
+              className="px-2.5 py-1 rounded-lg bg-white border border-indigo-200 text-indigo-800 font-bold text-[11px]"
             >
-              {/* Header & Action Bar */}
-              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-indigo-200 pb-3">
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-indigo-100 text-indigo-800">
-                      Relational Schema v{validation.schemaVersionDetected || 'unknown'}
-                    </span>
-                    <span
-                      id="v120ValidationStatusBadge"
-                      className={`text-[10px] font-black uppercase px-2 py-0.5 rounded border ${statusStyle}`}
-                    >
-                      {validation.status}
-                    </span>
-                    <span className="text-[10px] font-bold text-slate-500">
-                      {structure.worksheetOrder.length} sheets • {Object.keys(structure.tables).length} tables • {structure.totalDataValidations} validations
-                    </span>
-                  </div>
-                  <h4 id="v120PreviewTitle" className="text-sm font-black text-slate-900">
-                    {diff.subject} — {diff.chapterName}{' '}
-                    <span className="font-mono text-xs text-slate-500">
-                      ({diff.chapterId} • content v{diff.contentVersion})
-                    </span>
-                  </h4>
-                  <p className="text-[11px] font-semibold text-slate-500">
-                    File: {parsed.filename} • Existing formula IDs, unrelated chapters, and student FSRS mastery are preserved.
-                  </p>
-                </div>
+              Cancel
+            </button>
+          </div>
+        )}
 
-                <div className="flex items-center gap-1.5">
-                  <button
-                    id="confirmV120ImportBtn"
-                    type="button"
-                    disabled={!canCommit}
-                    onClick={async () => {
-                      if (!onCommitV120RelationalImport) return;
-                      setIsCommittingImport(true);
-                      try {
-                        await onCommitV120RelationalImport(parsed);
-                        setV120Preview(null);
-                      } finally {
-                        setIsCommittingImport(false);
-                      }
-                    }}
-                    className={`btn-3d text-xs py-1.5 px-3.5 ${
-                      canCommit ? 'btn-green' : 'bg-slate-200 text-slate-500 border-slate-300 cursor-not-allowed'
-                    }`}
-                  >
-                    {isDuplicateV120Batch
-                      ? '✓ Already Published (Idempotent)'
-                      : isCommittingImport
-                      ? '⏳ Staging & Publishing...'
-                      : validation.status === 'BLOCKED (SAMPLE)'
-                      ? '🚫 Production Publish Blocked (Sample Data)'
-                      : validation.status === 'FAIL'
-                      ? `🚫 Blocked (${validation.blockingErrors.length} Errors)`
-                      : '✅ Confirm & Publish v1.2.0 Chapter'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setV120Preview(null)}
-                    className="btn-3d btn-outline text-xs py-1.5 px-2.5"
-                  >
-                    ✕
-                  </button>
-                </div>
+        {/* Structured Import Error Recovery Banner */}
+        {importPhase === 'failed' && importError && (
+          <div
+            id="unifiedImportErrorBanner"
+            className="p-3.5 rounded-2xl bg-rose-50 border-2 border-rose-300 flex flex-wrap items-start justify-between gap-3 text-xs"
+          >
+            <div className="space-y-1 min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="font-mono text-[10px] font-black uppercase px-1.5 py-0.5 rounded bg-rose-200 text-rose-900">
+                  {importError.category}
+                </span>
+                <span className="font-black text-rose-950">Import Failed</span>
               </div>
-
-              {/* Relational Entity Counts Grid */}
-              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
-                {entitySummaryItems.map(([label, count]) => (
-                  <div
-                    key={label}
-                    className="bg-white rounded-xl border border-slate-200 px-2.5 py-2 text-center"
-                  >
-                    <div className="text-base font-black text-slate-800">{count}</div>
-                    <div className="text-[10px] font-bold text-slate-500 uppercase tracking-tight">
-                      {label}
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              {/* Diff Summary Strip */}
-              <div className="flex flex-wrap items-center gap-2 text-xs bg-white p-2.5 rounded-xl border border-slate-200">
-                <span className="font-extrabold text-slate-700 mr-1">Formula Diff:</span>
-                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-black">
-                  +{diff.newCount} New
-                </span>
-                <span className="px-2 py-0.5 rounded bg-sky-100 text-sky-800 font-black">
-                  {diff.updatedCount} Updated (ID &amp; FSRS preserved)
-                </span>
-                <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-black">
-                  {diff.unchangedCount} Unchanged
-                </span>
-                <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-black">
-                  {diff.conflictCount} Conflicting
-                </span>
-              </div>
-
-              {/* Sample Readiness Gate Banner */}
-              {validation.status === 'BLOCKED (SAMPLE)' && (
-                <div
-                  id="v120SampleBlockedBanner"
-                  className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-1"
-                >
-                  <div className="font-black">
-                    Production Readiness Gate: BLOCKED (SAMPLE) — {validation.sampleBreakdown.totalSampleMarkers} sample/unready marker(s) detected
-                  </div>
-                  <div className="text-[11px] font-semibold">
-                    Manifest unready: {validation.sampleBreakdown.manifestUnready} • Formulas sample_only: {validation.sampleBreakdown.formulasSample} • FormulaRelationships sample_only: {validation.sampleBreakdown.formulaRelationshipsSample} • ConceptRelationships sample_only: {validation.sampleBreakdown.conceptRelationshipsSample} • DistractorRules sample_only: {validation.sampleBreakdown.distractorRulesSample}.
-                    Replace all sample_only records and set Manifest.validation_status = &apos;passed&apos; to enable production publishing.
-                  </div>
-                </div>
-              )}
-
-              {/* Blocking Validation Errors */}
-              {validation.blockingErrors.length > 0 && (
-                <div
-                  id="v120BlockingErrorsBox"
-                  className="p-3 rounded-xl bg-rose-50 border border-rose-300 space-y-1.5"
-                >
-                  <div className="text-xs font-black text-rose-900">
-                    Blocking Validation Errors ({validation.blockingErrors.length})
-                  </div>
-                  <div className="max-h-44 overflow-y-auto space-y-1 pr-1">
-                    {validation.blockingErrors.map((err, idx) => (
-                      <div
-                        key={`${err.code}-${idx}`}
-                        className="text-[11px] font-semibold text-rose-800 bg-white/80 rounded-lg px-2.5 py-1 border border-rose-200"
-                      >
-                        <span className="font-mono font-black text-rose-900">[{err.code}]</span>{' '}
-                        <span className="font-extrabold">
-                          {err.sheet}
-                          {err.row ? ` R${err.row}` : ''}
-                          {err.column ? `.${err.column}` : ''}:
-                        </span>{' '}
-                        {err.message}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Warnings */}
-              {validation.warnings.length > 0 && (
-                <details className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 text-xs" open={validation.status === 'BLOCKED (SAMPLE)'}>
-                  <summary className="cursor-pointer font-black text-amber-900 select-none">
-                    Warnings &amp; Advisory Checks ({validation.warnings.length})
-                  </summary>
-                  <div className="mt-2 max-h-36 overflow-y-auto space-y-1 pr-1">
-                    {validation.warnings.map((w, idx) => (
-                      <div
-                        key={`${w.code}-${idx}`}
-                        className="text-[11px] font-semibold text-amber-900 bg-white/80 rounded-lg px-2.5 py-1 border border-amber-200"
-                      >
-                        <span className="font-mono font-black">[{w.code}]</span>{' '}
-                        <span className="font-extrabold">
-                          {w.sheet}
-                          {w.row ? ` R${w.row}` : ''}
-                          {w.column ? `.${w.column}` : ''}:
-                        </span>{' '}
-                        {w.message}
-                      </div>
-                    ))}
-                  </div>
-                </details>
-              )}
-
-              {/* Formula Diff Table */}
-              {diff.items.length > 0 && (
-                <div className="overflow-x-auto max-h-60 overflow-y-auto rounded-xl border border-slate-200 bg-white">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead className="bg-slate-100 text-[10px] uppercase text-slate-600 sticky top-0">
-                      <tr>
-                        <th className="p-2 font-black">Formula ID</th>
-                        <th className="p-2 font-black">Name &amp; Topic</th>
-                        <th className="p-2 font-black">Rendered LaTeX</th>
-                        <th className="p-2 font-black">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {diff.items.map((item) => (
-                        <tr key={item.formulaId} className="hover:bg-slate-50">
-                          <td className="p-2 font-mono text-[11px] font-bold text-slate-700 whitespace-nowrap">
-                            {item.formulaId}
-                          </td>
-                          <td className="p-2">
-                            <div className="font-extrabold text-slate-800">{item.formulaName}</div>
-                            <div className="text-[10px] font-semibold text-slate-500">
-                              {item.topicName}
-                            </div>
-                            {item.conflictReason && (
-                              <div className="text-[10px] font-bold text-amber-800 mt-0.5">
-                                {item.conflictReason}
-                              </div>
-                            )}
-                          </td>
-                          <td className="p-2">
-                            <div
-                              className="text-xs"
-                              dangerouslySetInnerHTML={{ __html: renderMath(item.latex, false) }}
-                            />
-                          </td>
-                          <td className="p-2 whitespace-nowrap">
-                            <span
-                              className={`text-[10px] font-black uppercase px-2 py-0.5 rounded ${
-                                item.status === 'new'
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : item.status === 'updated'
-                                  ? 'bg-sky-100 text-sky-800'
-                                  : item.status === 'conflict'
-                                  ? 'bg-amber-100 text-amber-900'
-                                  : 'bg-slate-100 text-slate-600'
-                              }`}
-                            >
-                              {item.status}
-                            </span>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+              <p className="font-bold text-rose-900">{importError.message}</p>
+              {importError.recoveryHint && (
+                <p className="text-[11px] font-semibold text-rose-700">
+                  {importError.recoveryHint}
+                </p>
               )}
             </div>
-          );
-        })()}
+            <div className="flex items-center gap-1.5 shrink-0">
+              {lastRetryActionRef.current && (
+                <button
+                  id="retryUnifiedImportBtn"
+                  type="button"
+                  onClick={() => {
+                    const retryFn = lastRetryActionRef.current;
+                    if (retryFn) void retryFn();
+                  }}
+                  className="btn-3d btn-blue text-xs py-1 px-3"
+                >
+                  🔁 Retry
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setImportError(null);
+                  setImportPhase(v120Session ? 'selecting_formulas' : 'idle');
+                }}
+                className="btn-3d btn-outline text-xs py-1 px-2.5"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Import Completion Summary Banner */}
+        {importPhase === 'completed' && importCompletedSummary && (
+          <div
+            id="unifiedImportCompletedBanner"
+            className="p-3.5 rounded-2xl bg-emerald-50 border-2 border-emerald-300 flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <div className="space-y-0.5">
+              <div className="font-black text-emerald-950">
+                ✅ Import Completed — {importCompletedSummary.chapterName} ({importCompletedSummary.sourceLabel})
+              </div>
+              <div className="text-[11px] font-semibold text-emerald-800">
+                Imported {importCompletedSummary.importedCount} formula(s): +{importCompletedSummary.addedCount} new,{' '}
+                {importCompletedSummary.updatedCount} updated, {importCompletedSummary.unchangedCount} unchanged
+                {importCompletedSummary.prunedRelationshipCount > 0
+                  ? ` • ${importCompletedSummary.prunedRelationshipCount} optional cross-reference(s) cleanly pruned`
+                  : ''}
+                .
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setImportCompletedSummary(null);
+                setImportPhase('idle');
+              }}
+              className="px-2.5 py-1 rounded-lg bg-white border border-emerald-200 text-emerald-800 font-bold text-[11px]"
+            >
+              Done
+            </button>
+          </div>
+        )}
+
+        {/* Unified Formulingo v1.2.0 Interactive Preview, Formula Selection & Confirmation Panel */}
+        {v120Session && (
+          <UnifiedFormulaSelectionPanel
+            workbook={v120Session.workbook}
+            parsed={v120Session.parsed}
+            fullDiff={v120Session.diff}
+            existingFormulas={formulas}
+            relationalPackages={relationalPackages}
+            completedBatchKeys={completedBatchKeys}
+            selectedFormulaIds={selectedFormulaIds}
+            onChangeSelectedFormulaIds={setSelectedFormulaIds}
+            isImporting={isCommittingImport}
+            importProgressText={importStatusMessage}
+            onConfirmImport={handleConfirmUnifiedV120Import}
+            onCancel={() => {
+              setV120Session(null);
+              setSelectedFormulaIds(new Set());
+              setImportError(null);
+              setImportPhase('idle');
+            }}
+          />
+        )}
 
         {/* Universal Import Column Mapper & Preview Panel (Legacy Flat Format) */}
         {previewRows.length > 0 && (
@@ -1074,6 +1255,14 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
               </h3>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={isImportPipelineBusy}
+                onClick={handleStartGoogleDriveImport}
+                className="btn-3d btn-purple text-xs py-1.5 px-3 disabled:opacity-60"
+              >
+                📑 Pick Sheet / Excel
+              </button>
               {!hasDriveToken ? (
                 <button
                   type="button"
@@ -1113,7 +1302,7 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
             <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1 text-xs">
               {driveFiles.length === 0 ? (
                 <div className="text-slate-500 italic py-1">
-                  No Formulingo backups or spreadsheets listed yet. Click &ldquo;Save Backup to Drive&rdquo; or &ldquo;Refresh Drive&rdquo;.
+                  No Formulingo backups or spreadsheets listed yet. Click &ldquo;Pick Sheet / Excel&rdquo;, &ldquo;Save Backup to Drive&rdquo;, or &ldquo;Refresh Drive&rdquo;.
                 </div>
               ) : (
                 driveFiles.map((df) => (
@@ -1124,17 +1313,18 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
                     <div className="min-w-0">
                       <div className="font-extrabold text-slate-800 truncate">{df.name}</div>
                       <div className="text-[10px] text-slate-500">
-                        {df.mimeType} •{' '}
+                        {df.mimeType === GOOGLE_SHEETS_MIME ? 'Google Sheet' : df.mimeType} •{' '}
                         {df.modifiedTime ? new Date(df.modifiedTime).toLocaleString() : ''}
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
-                        onClick={() => onImportFromGoogleDrive(df)}
-                        className="px-2.5 py-1 rounded-lg bg-sky-100 hover:bg-sky-200 text-sky-900 font-extrabold text-[11px]"
+                        disabled={isImportPipelineBusy}
+                        onClick={() => void handleLoadFromDriveListItem(df)}
+                        className="px-2.5 py-1 rounded-lg bg-sky-100 hover:bg-sky-200 text-sky-900 font-extrabold text-[11px] disabled:opacity-60"
                       >
-                        ⬇ Load from Drive
+                        ⬇ {df.mimeType === GOOGLE_SHEETS_MIME ? 'Import Sheet' : 'Load from Drive'}
                       </button>
                       <button
                         type="button"
