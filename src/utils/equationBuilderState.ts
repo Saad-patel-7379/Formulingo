@@ -1,3 +1,4 @@
+import type { ActiveLessonSession } from '../types/formula';
 import {
   formatTileForDisplay,
   joinTilesToLatex,
@@ -354,5 +355,31 @@ export function resetEquationBuilder(
     placedTiles: [],
     history: [...state.history.slice(-19), state.placedTiles],
     lastAnnouncement: 'Cleared all tiles from equation construction area.',
+  };
+}
+
+/**
+ * Resolves the authoritative answered/correct feedback state for the active exercise.
+ * Always relies on the explicit `lastAnswerCorrect` boolean recorded at submission time
+ * rather than comparing FSRS mastery deltas (which can be equal on wrong answers when
+ * mastery is 0% or clamped, causing false green "Verified!" banners).
+ */
+export function resolveLessonFeedbackState(
+  lesson: Pick<
+    ActiveLessonSession,
+    'answeredCurrent' | 'lastAnswerCorrect' | 'deltas' | 'queue' | 'currentIndex'
+  > | null
+): { isAnswered: boolean; wasCorrect: boolean } {
+  if (!lesson || !lesson.answeredCurrent) {
+    return { isAnswered: false, wasCorrect: false };
+  }
+  if (typeof lesson.lastAnswerCorrect === 'boolean') {
+    return { isAnswered: true, wasCorrect: lesson.lastAnswerCorrect };
+  }
+  const currentItem = lesson.queue[lesson.currentIndex];
+  const lastDelta = currentItem ? lesson.deltas[currentItem.rec.id] : undefined;
+  return {
+    isAnswered: true,
+    wasCorrect: Boolean(lastDelta && lastDelta.newMastery > lastDelta.oldMastery),
   };
 }

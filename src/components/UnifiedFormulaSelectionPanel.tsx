@@ -1,15 +1,16 @@
 import React, { useMemo, useState } from 'react';
 import type { FormulaRecord } from '../types/formula';
-import { renderMath } from '../utils/mathRenderer';
+import { formatTextWithMath, renderMath } from '../utils/mathRenderer';
 import type { NormalizedWorkbook } from '../utils/normalizedWorkbook';
 import type { RelationalChapterPackage, V120ParsedWorkbook } from '../utils/v120Schema';
 import {
+  type V120SelectableFormulaItem,
   type V120SelectionResolution,
   buildSelectableFormulaList,
   filterSelectableFormulas,
   resolveV120SelectionDependencies,
 } from '../utils/v120SelectionEngine';
-import type { V120ImportDiffSummary } from '../utils/v120WorkbookImporter';
+import type { V120FormulaDiffStatus, V120ImportDiffSummary } from '../utils/v120WorkbookImporter';
 
 interface UnifiedFormulaSelectionPanelProps {
   workbook: NormalizedWorkbook;
@@ -22,14 +23,54 @@ interface UnifiedFormulaSelectionPanelProps {
   onChangeSelectedFormulaIds: (next: Set<string>) => void;
   isImporting: boolean;
   importProgressText?: string;
+  isRefetchingSource?: boolean;
+  onRefetchSource?: () => Promise<void>;
   onConfirmImport: (resolution: V120SelectionResolution) => Promise<void>;
   onCancel: () => void;
 }
+
+type DiffFilterOption = 'ALL' | V120FormulaDiffStatus;
+type SelectionFilterOption = 'ALL' | 'selected' | 'unselected';
+type SortOption = 'sheet_order' | 'diff_status' | 'name_asc' | 'difficulty' | 'warnings_first';
+type ViewModeOption = 'detailed' | 'compact';
+
+const DIFF_SORT_RANK: Record<V120FormulaDiffStatus, number> = {
+  conflict: 0,
+  updated: 1,
+  new: 2,
+  unchanged: 3,
+};
+
+const DIFFICULTY_SORT_RANK: Record<string, number> = {
+  foundational: 0,
+  easy: 0,
+  basic: 0,
+  standard: 1,
+  medium: 1,
+  intermediate: 1,
+  advanced: 2,
+  hard: 2,
+  olympiad: 3,
+};
 
 function formatSourceOriginLabel(source: NormalizedWorkbook['source']): string {
   if (source.originFormat === 'google-sheets') return 'Google Sheets';
   if (source.type === 'google-drive') return `Google Drive (${source.originFormat.toUpperCase()})`;
   return `Local ${source.originFormat.toUpperCase()}`;
+}
+
+function getDifficultyRank(val: string): number {
+  const key = (val || '').trim().toLowerCase();
+  if (key in DIFFICULTY_SORT_RANK) return DIFFICULTY_SORT_RANK[key];
+  return 99;
+}
+
+function hasBlockingErrorOrBlocked(item: V120SelectableFormulaItem): boolean {
+  return (
+    item.rowIssues.length > 0 ||
+    !item.isValidForSelection ||
+    item.verificationStatus === 'sample_only'
+  );
 }
 
 export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanelProps> = ({
@@ -43,21 +84,29 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
   onChangeSelectedFormulaIds,
   isImporting,
   importProgressText,
+  isRefetchingSource = false,
+  onRefetchSource,
   onConfirmImport,
   onCancel,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [topicFilter, setTopicFilter] = useState<string>('ALL');
+  const [diffFilter, setDiffFilter] = useState<DiffFilterOption>('ALL');
+  const [selectionFilter, setSelectionFilter] = useState<SelectionFilterOption>('ALL');
+  const [coreOnlyToggle, setCoreOnlyToggle] = useState(false);
+  const [supplementaryOnlyToggle, setSupplementaryOnlyToggle] = useState(false);
+  const [warningsOnlyToggle, setWarningsOnlyToggle] = useState(false);
+  const [errorsOnlyToggle, setErrorsOnlyToggle] = useState(false);
+  const [difficultyFilter, setDifficultyFilter] = useState<string>('ALL');
+  const [sortBy, setSortBy] = useState<SortOption>('sheet_order');
+  const [viewMode, setViewMode] = useState<ViewModeOption>('detailed');
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+  const [copiedQaFeedback, setCopiedQaFeedback] = useState(false);
   const [step, setStep] = useState<'selection' | 'confirm'>('selection');
 
   const previewModel = useMemo(
     () => buildSelectableFormulaList(parsed, fullDiff),
     [parsed, fullDiff]
-  );
-
-  const filteredItems = useMemo(
-    () => filterSelectableFormulas(previewModel.items, searchQuery, topicFilter),
-    [previewModel.items, searchQuery, topicFilter]
   );
 
   // Live relational dependency resolution + subset validation
@@ -77,6 +126,134 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
     [resolution.mandatoryDependencies]
   );
 
+  const existingFormulaById = useMemo(
+    () => new Map(existingFormulas.map((f) => [f.id, f])),
+    [existingFormulas]
+  );
+
+  const isReimportingExistingChapter = useMemo(
+    () =>
+      relationalPackages.some((p) => p.chapterId === fullDiff.chapterId) ||
+      existingFormulas.some(
+        (f) => f.chapterId === fullDiff.chapterId || f.relationalPackageId === fullDiff.chapterId
+      ),
+    [relationalPackages, existingFormulas, fullDiff.chapterId]
+  );
+
+  // Counts for Diff Status pills & Difficulty dropdown (from full parsed workbook)
+  const diffCounts = useMemo(() => {
+    const counts = { all: previewModel.items.length, new: 0, updated: 0, unchanged: 0, conflict: 0 };
+    for (const item of previewModel.items) {
+      counts[item.diffStatus] += 1;
+    }
+    return counts;
+  }, [previewModel.items]);
+
+  const qualityCounts = useMemo(() => {
+    let warnings = 0;
+    let errors = 0;
+    let core = 0;
+    let supplementary = 0;
+    for (const item of previewModel.items) {
+      if (item.rowWarnings.length > 0) warnings++;
+      if (hasBlockingErrorOrBlocked(item)) errors++;
+      if (item.isSupplementary) supplementary++;
+      else core++;
+    }
+    return { warnings, errors, core, supplementary };
+  }, [previewModel.items]);
+
+  const difficultyOptions = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of previewModel.items) {
+      const diffVal = (item.difficulty || '').trim();
+      if (!diffVal) continue;
+      map.set(diffVal, (map.get(diffVal) || 0) + 1);
+    }
+    return Array.from(map.entries())
+      .map(([value, count]) => ({ value, count }))
+      .sort((a, b) => getDifficultyRank(a.value) - getDifficultyRank(b.value) || a.value.localeCompare(b.value));
+  }, [previewModel.items]);
+
+  const sheetOrderIndex = useMemo(() => {
+    const idx = new Map<string, number>();
+    previewModel.items.forEach((item, i) => idx.set(item.formulaId, i));
+    return idx;
+  }, [previewModel.items]);
+
+  const hasActiveFilters =
+    Boolean(searchQuery.trim()) ||
+    topicFilter !== 'ALL' ||
+    diffFilter !== 'ALL' ||
+    selectionFilter !== 'ALL' ||
+    coreOnlyToggle ||
+    supplementaryOnlyToggle ||
+    warningsOnlyToggle ||
+    errorsOnlyToggle ||
+    difficultyFilter !== 'ALL' ||
+    sortBy !== 'sheet_order';
+
+  const filteredItems = useMemo(() => {
+    const base = filterSelectableFormulas(previewModel.items, searchQuery, topicFilter);
+    const narrowed = base.filter((item) => {
+      if (diffFilter !== 'ALL' && item.diffStatus !== diffFilter) return false;
+      const isChecked =
+        selectedFormulaIds.has(item.formulaId) || mandatoryDepByFormulaId.has(item.formulaId);
+      if (selectionFilter === 'selected' && !isChecked) return false;
+      if (selectionFilter === 'unselected' && isChecked) return false;
+      if (coreOnlyToggle && item.isSupplementary) return false;
+      if (supplementaryOnlyToggle && !item.isSupplementary) return false;
+      if (warningsOnlyToggle && item.rowWarnings.length === 0) return false;
+      if (errorsOnlyToggle && !hasBlockingErrorOrBlocked(item)) return false;
+      if (difficultyFilter !== 'ALL' && (item.difficulty || '').trim() !== difficultyFilter) {
+        return false;
+      }
+      return true;
+    });
+
+    if (sortBy === 'sheet_order') return narrowed;
+
+    const sorted = [...narrowed];
+    sorted.sort((a, b) => {
+      if (sortBy === 'diff_status') {
+        const d = DIFF_SORT_RANK[a.diffStatus] - DIFF_SORT_RANK[b.diffStatus];
+        if (d !== 0) return d;
+      } else if (sortBy === 'name_asc') {
+        const n = a.formulaName.localeCompare(b.formulaName);
+        if (n !== 0) return n;
+      } else if (sortBy === 'difficulty') {
+        const dr = getDifficultyRank(a.difficulty) - getDifficultyRank(b.difficulty);
+        if (dr !== 0) return dr;
+        const ds = (a.difficulty || '').localeCompare(b.difficulty || '');
+        if (ds !== 0) return ds;
+      } else if (sortBy === 'warnings_first') {
+        const errDiff = (b.rowIssues.length > 0 ? 1 : 0) - (a.rowIssues.length > 0 ? 1 : 0);
+        if (errDiff !== 0) return errDiff;
+        const warnDiff = b.rowWarnings.length - a.rowWarnings.length;
+        if (warnDiff !== 0) return warnDiff;
+      }
+      return (sheetOrderIndex.get(a.formulaId) ?? 0) - (sheetOrderIndex.get(b.formulaId) ?? 0);
+    });
+    return sorted;
+  }, [
+    previewModel.items,
+    searchQuery,
+    topicFilter,
+    diffFilter,
+    selectionFilter,
+    coreOnlyToggle,
+    supplementaryOnlyToggle,
+    warningsOnlyToggle,
+    errorsOnlyToggle,
+    difficultyFilter,
+    sortBy,
+    selectedFormulaIds,
+    mandatoryDepByFormulaId,
+    sheetOrderIndex,
+  ]);
+
+  const isFilteredNarrowed = filteredItems.length < previewModel.items.length;
+
   const activeValidation = resolution.hasZeroSelection
     ? parsed.validation
     : resolution.subsetParsed.validation;
@@ -89,7 +266,37 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
     !resolution.hasZeroSelection &&
     activeValidation.canPublishToProduction &&
     !isImporting &&
+    !isRefetchingSource &&
     !isDuplicateBatch;
+
+  const validSupplementaryIds = useMemo(
+    () =>
+      previewModel.items
+        .filter((i) => i.isSupplementary && i.isValidForSelection)
+        .map((i) => i.formulaId),
+    [previewModel.items]
+  );
+
+  const allSupplementarySelected =
+    validSupplementaryIds.length > 0 &&
+    validSupplementaryIds.every((id) => selectedFormulaIds.has(id));
+
+  const googleSheetUrl = workbook.source.spreadsheetId
+    ? `https://docs.google.com/spreadsheets/d/${workbook.source.spreadsheetId}/edit`
+    : null;
+
+  const handleResetFilters = () => {
+    setSearchQuery('');
+    setTopicFilter('ALL');
+    setDiffFilter('ALL');
+    setSelectionFilter('ALL');
+    setCoreOnlyToggle(false);
+    setSupplementaryOnlyToggle(false);
+    setWarningsOnlyToggle(false);
+    setErrorsOnlyToggle(false);
+    setDifficultyFilter('ALL');
+    setSortBy('sheet_order');
+  };
 
   const handleToggleFormula = (formulaId: string) => {
     const next = new Set(selectedFormulaIds);
@@ -101,7 +308,7 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
     onChangeSelectedFormulaIds(next);
   };
 
-  const handleSelectAll = () => {
+  const handleSelectAllValid = () => {
     const next = new Set(selectedFormulaIds);
     for (const item of previewModel.items) {
       if (item.isValidForSelection) {
@@ -115,7 +322,18 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
     onChangeSelectedFormulaIds(new Set());
   };
 
-  const handleSelectVisible = () => {
+  const handleInvertSelection = () => {
+    const next = new Set<string>();
+    for (const item of previewModel.items) {
+      if (!item.isValidForSelection) continue;
+      if (!selectedFormulaIds.has(item.formulaId)) {
+        next.add(item.formulaId);
+      }
+    }
+    onChangeSelectedFormulaIds(next);
+  };
+
+  const handleSelectFiltered = () => {
     const next = new Set(selectedFormulaIds);
     for (const item of filteredItems) {
       if (item.isValidForSelection) {
@@ -123,6 +341,118 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
       }
     }
     onChangeSelectedFormulaIds(next);
+  };
+
+  const handleDeselectFiltered = () => {
+    const next = new Set(selectedFormulaIds);
+    for (const item of filteredItems) {
+      next.delete(item.formulaId);
+    }
+    onChangeSelectedFormulaIds(next);
+  };
+
+  const handleToggleSupplementary = () => {
+    if (validSupplementaryIds.length === 0) return;
+    const next = new Set(selectedFormulaIds);
+    if (allSupplementarySelected) {
+      for (const id of validSupplementaryIds) next.delete(id);
+    } else {
+      for (const id of validSupplementaryIds) next.add(id);
+    }
+    onChangeSelectedFormulaIds(next);
+  };
+
+  const handleToggleExpand = (formulaId: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(formulaId)) next.delete(formulaId);
+      else next.add(formulaId);
+      return next;
+    });
+  };
+
+  const handleExpandAllVisible = () => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      for (const item of filteredItems) next.add(item.formulaId);
+      return next;
+    });
+  };
+
+  const handleCollapseAll = () => {
+    setExpandedIds(new Set());
+  };
+
+  const handleCopyQaReport = async () => {
+    const lines: string[] = [
+      `# Formulingo v${activeValidation.schemaVersionDetected || '1.2.0'} Import QA Report`,
+      '',
+      '## Chapter Metadata',
+      `- **Subject**: ${fullDiff.subject}`,
+      `- **Chapter**: ${fullDiff.chapterName} (\`${fullDiff.chapterId}\`)`,
+      `- **Content Version**: \`${fullDiff.contentVersion}\``,
+      `- **Source**: ${workbook.source.fileName} (${formatSourceOriginLabel(workbook.source)})`,
+    ];
+    if (googleSheetUrl) {
+      lines.push(`- **Google Sheet URL**: ${googleSheetUrl}`);
+    }
+    lines.push(
+      `- **Validation Status**: **${activeValidation.status}**`,
+      `- **Selected Formulas**: ${resolution.effectiveFormulaIds.length} / ${previewModel.totalFormulas} (Supplementary: ${previewModel.supplementaryCount})`,
+      '',
+      '## Diff Summary',
+      `- **New**: +${activeDiff.newCount}`,
+      `- **Updated (FSRS Preserved)**: ${activeDiff.updatedCount}`,
+      `- **Unchanged**: ${activeDiff.unchangedCount}`,
+      `- **Conflicts**: ${activeDiff.conflictCount}`,
+      `- **Removed / Deactivated (FSRS Preserved)**: ${resolution.removedFormulaIds.length}`
+    );
+
+    if (resolution.removedFormulaIds.length > 0) {
+      lines.push(`  - IDs: ${resolution.removedFormulaIds.map((id) => `\`${id}\``).join(', ')}`);
+    }
+
+    lines.push('', `## Blocking Errors (${activeValidation.blockingErrors.length})`);
+    if (activeValidation.blockingErrors.length === 0) {
+      lines.push('- None');
+    } else {
+      for (const err of activeValidation.blockingErrors) {
+        lines.push(
+          `- \`[${err.code}]\` **${err.sheet}${err.row ? ` R${err.row}` : ''}${err.column ? `.${err.column}` : ''}**: ${err.message}`
+        );
+      }
+    }
+
+    lines.push('', `## Warnings (${activeValidation.warnings.length})`);
+    if (activeValidation.warnings.length === 0) {
+      lines.push('- None');
+    } else {
+      for (const w of activeValidation.warnings) {
+        lines.push(
+          `- \`[${w.code}]\` **${w.sheet}${w.row ? ` R${w.row}` : ''}${w.column ? `.${w.column}` : ''}**: ${w.message}`
+        );
+      }
+    }
+
+    const reportText = lines.join('\n');
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(reportText);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = reportText;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedQaFeedback(true);
+      window.setTimeout(() => setCopiedQaFeedback(false), 2500);
+    } catch {
+      // Ignore clipboard failure silently
+    }
   };
 
   const statusTone =
@@ -133,6 +463,10 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
       : 'text-rose-900 bg-rose-50 border-rose-200';
 
   const entityCounts = resolution.subsetParsed.validation.entityCounts;
+  const showPartialReimportWarning =
+    isReimportingExistingChapter &&
+    resolution.effectiveFormulaIds.length > 0 &&
+    resolution.effectiveFormulaIds.length < previewModel.validFormulaCount;
 
   return (
     <div
@@ -143,7 +477,7 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
     >
       {/* Top Preview Summary Header */}
       <div className="p-4 sm:p-5 border-b border-slate-200 bg-slate-50/70 space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+        <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
           <div className="space-y-1 min-w-0">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600 font-medium">
               <span className="font-semibold text-slate-900">
@@ -177,7 +511,7 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             {step === 'selection' ? (
               <button
                 id="confirmV120ImportBtn"
@@ -231,13 +565,72 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
             <button
               id="closeV120PreviewBtn"
               type="button"
-              disabled={isImporting}
+              disabled={isImporting || isRefetchingSource}
               onClick={onCancel}
               aria-label="Close import preview"
               className="px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-600 text-xs font-bold min-h-[40px]"
             >
               Cancel
             </button>
+          </div>
+        </div>
+
+        {/* Header Quick-Action Bar */}
+        <div
+          id="v120QuickActionBar"
+          className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            {googleSheetUrl && (
+              <a
+                id="openSourceGoogleSheetLink"
+                href={googleSheetUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold transition-colors"
+              >
+                <span>↗</span>
+                <span>Open in Google Sheets</span>
+              </a>
+            )}
+            {onRefetchSource && (
+              <button
+                id="refetchLiveSheetBtn"
+                type="button"
+                disabled={isImporting || isRefetchingSource}
+                onClick={() => void onRefetchSource()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-xs font-semibold transition-colors disabled:opacity-60"
+              >
+                {isRefetchingSource ? (
+                  <>
+                    <span className="inline-block w-3 h-3 rounded-full border-2 border-sky-700 border-t-transparent animate-spin" />
+                    <span>Re-fetching Live Sheet...</span>
+                  </>
+                ) : (
+                  <>
+                    <span>↻</span>
+                    <span>Re-fetch Live Sheet</span>
+                  </>
+                )}
+              </button>
+            )}
+            <button
+              id="copyQaReportBtn"
+              type="button"
+              onClick={() => void handleCopyQaReport()}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                copiedQaFeedback
+                  ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                  : 'border-slate-300 bg-white hover:bg-slate-100 text-slate-700'
+              }`}
+            >
+              <span>{copiedQaFeedback ? '✓' : '📋'}</span>
+              <span>{copiedQaFeedback ? 'Copied QA Report' : 'Copy QA Report'}</span>
+            </button>
+          </div>
+
+          <div className="text-[11px] font-mono text-slate-500">
+            Batch: <span className="text-slate-700">{activeDiff.idempotencyKey}</span>
           </div>
         </div>
 
@@ -265,8 +658,8 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
             </div>
           </div>
           <div className="bg-white rounded-xl border border-slate-200 px-3 py-2">
-            <div className="text-[11px] font-medium text-slate-500">Supplementary</div>
-            <div className="text-lg font-extrabold text-slate-800 font-mono tabular-nums">
+            <div className="text-[11px] font-medium text-slate-500">Supplementary (6969)</div>
+            <div className="text-lg font-extrabold text-indigo-700 font-mono tabular-nums">
               {previewModel.supplementaryCount}
             </div>
           </div>
@@ -339,6 +732,33 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
           </div>
         )}
 
+        {showPartialReimportWarning && (
+          <div
+            id="v120PartialReimportWarning"
+            className="p-3 rounded-xl bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950"
+          >
+            <div className="space-y-0.5">
+              <div className="font-bold">
+                Partial Chapter Re-Import ({resolution.effectiveFormulaIds.length} of{' '}
+                {previewModel.validFormulaCount} valid formulas selected)
+              </div>
+              <div className="text-[11px] text-amber-900">
+                Chapter <span className="font-mono font-semibold">{fullDiff.chapterId}</span>{' '}
+                already exists. Importing a partial selection replaces the stored chapter package
+                subset without deactivating omitted formulas.
+              </div>
+            </div>
+            <button
+              id="restoreFullChapterSelectionBtn"
+              type="button"
+              onClick={handleSelectAllValid}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] whitespace-nowrap"
+            >
+              Restore Full Chapter Selection ({previewModel.validFormulaCount})
+            </button>
+          </div>
+        )}
+
         {resolution.mandatoryDependencies.length > 0 && (
           <div
             id="v120MandatoryDependenciesBanner"
@@ -387,89 +807,338 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
         )}
       </div>
 
-      {/* STEP 1: INTERACTIVE FORMULA SELECTION VIEW */}
+      {/* STEP 1: INTERACTIVE FORMULA SELECTION & QA WORKSPACE */}
       {step === 'selection' && (
-        <div className="p-4 sm:p-5 space-y-4">
-          {/* Search, Topic Filter & Selection Toolbar */}
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5 pb-3 border-b border-slate-200">
-            <div className="flex flex-col sm:flex-row sm:items-center gap-2 flex-1 min-w-0">
+        <div className="p-4 sm:p-5 space-y-3.5">
+          {/* Primary Search, Topic, Difficulty & Sort Row */}
+          <div className="space-y-2.5 pb-3 border-b border-slate-200">
+            <div className="flex flex-col lg:flex-row lg:items-center gap-2">
               <input
                 id="formulaSelectionSearchInput"
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search by formula name, topic, concept, or notation..."
+                placeholder="Search by formula name, ID, topic, concept, family, or LaTeX..."
                 aria-label="Search formulas in preview"
-                className="flex-1 min-w-0 px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500 min-h-[40px]"
+                className="flex-1 min-w-0 px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500 min-h-[38px]"
               />
-              {previewModel.topics.length > 1 && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {previewModel.topics.length > 1 && (
+                  <select
+                    id="formulaSelectionTopicFilter"
+                    value={topicFilter}
+                    onChange={(e) => setTopicFilter(e.target.value)}
+                    aria-label="Filter formulas by topic"
+                    className="px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-700 focus:outline-none focus:border-emerald-500 min-h-[38px]"
+                  >
+                    <option value="ALL">All Topics ({previewModel.totalFormulas})</option>
+                    {previewModel.topics.map((t) => (
+                      <option key={t.topicId} value={t.topicId}>
+                        {t.topicName} ({t.count})
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {difficultyOptions.length > 0 && (
+                  <select
+                    id="formulaSelectionDifficultyFilter"
+                    value={difficultyFilter}
+                    onChange={(e) => setDifficultyFilter(e.target.value)}
+                    aria-label="Filter formulas by difficulty"
+                    className="px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-700 focus:outline-none focus:border-emerald-500 min-h-[38px]"
+                  >
+                    <option value="ALL">All Difficulties</option>
+                    {difficultyOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.value} ({opt.count})
+                      </option>
+                    ))}
+                  </select>
+                )}
+
                 <select
-                  id="formulaSelectionTopicFilter"
-                  value={topicFilter}
-                  onChange={(e) => setTopicFilter(e.target.value)}
-                  aria-label="Filter formulas by topic"
-                  className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-700 focus:outline-none focus:border-emerald-500 min-h-[40px]"
+                  id="formulaSelectionSortBy"
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as SortOption)}
+                  aria-label="Sort formulas"
+                  className="px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-700 focus:outline-none focus:border-emerald-500 min-h-[38px]"
                 >
-                  <option value="ALL">All Topics ({previewModel.totalFormulas})</option>
-                  {previewModel.topics.map((t) => (
-                    <option key={t.topicId} value={t.topicId}>
-                      {t.topicName} ({t.count})
-                    </option>
-                  ))}
+                  <option value="sheet_order">Sort: Sheet Order</option>
+                  <option value="diff_status">Sort: Diff Status</option>
+                  <option value="name_asc">Sort: Name A–Z</option>
+                  <option value="difficulty">Sort: Difficulty</option>
+                  <option value="warnings_first">Sort: Warnings First</option>
                 </select>
-              )}
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <span
-                id="formulaSelectionCounterText"
-                className="text-xs font-semibold text-slate-600 font-mono tabular-nums mr-1"
-              >
-                {resolution.effectiveFormulaIds.length} of {previewModel.totalFormulas} selected
-              </span>
-              <button
-                id="formulaSelectAllBtn"
-                type="button"
-                onClick={handleSelectAll}
-                className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 whitespace-nowrap min-h-[36px]"
-              >
-                Select All
-              </button>
-              <button
-                id="formulaDeselectAllBtn"
-                type="button"
-                onClick={handleDeselectAll}
-                className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 whitespace-nowrap min-h-[36px]"
-              >
-                Deselect All
-              </button>
-              {searchQuery.trim() && filteredItems.length > 0 && (
+            {/* Diff Status, Selection State & Attribute / Quality Filters */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {/* Diff Status Group */}
+                <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                  {(
+                    [
+                      { key: 'ALL', label: 'All', count: diffCounts.all },
+                      { key: 'new', label: 'New', count: diffCounts.new },
+                      { key: 'updated', label: 'Updated', count: diffCounts.updated },
+                      { key: 'unchanged', label: 'Unchanged', count: diffCounts.unchanged },
+                      { key: 'conflict', label: 'Conflicts', count: diffCounts.conflict },
+                    ] as Array<{ key: DiffFilterOption; label: string; count: number }>
+                  ).map((btn) => (
+                    <button
+                      key={btn.key}
+                      type="button"
+                      onClick={() => setDiffFilter(btn.key)}
+                      className={`px-2 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                        diffFilter === btn.key
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:bg-slate-200/70'
+                      }`}
+                    >
+                      {btn.label}{' '}
+                      <span className="font-mono opacity-80">({btn.count})</span>
+                    </button>
+                  ))}
+                </div>
+
+                {/* Selection State Group */}
+                <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                  {(
+                    [
+                      { key: 'ALL', label: 'All' },
+                      { key: 'selected', label: 'Selected' },
+                      { key: 'unselected', label: 'Unselected' },
+                    ] as Array<{ key: SelectionFilterOption; label: string }>
+                  ).map((btn) => (
+                    <button
+                      key={btn.key}
+                      type="button"
+                      onClick={() => setSelectionFilter(btn.key)}
+                      className={`px-2 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                        selectionFilter === btn.key
+                          ? 'bg-emerald-700 text-white'
+                          : 'text-slate-600 hover:bg-slate-200/70'
+                      }`}
+                    >
+                      {btn.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Attribute / Quality Toggles */}
                 <button
                   type="button"
-                  onClick={handleSelectVisible}
-                  className="px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-xs font-semibold text-emerald-800 whitespace-nowrap min-h-[36px]"
+                  onClick={() => {
+                    const next = !coreOnlyToggle;
+                    setCoreOnlyToggle(next);
+                    if (next) setSupplementaryOnlyToggle(false);
+                  }}
+                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors ${
+                    coreOnlyToggle
+                      ? 'border-slate-900 bg-slate-900 text-white'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
                 >
-                  Select Matches ({filteredItems.length})
+                  Core Only ({qualityCounts.core})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !supplementaryOnlyToggle;
+                    setSupplementaryOnlyToggle(next);
+                    if (next) setCoreOnlyToggle(false);
+                  }}
+                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors ${
+                    supplementaryOnlyToggle
+                      ? 'border-indigo-700 bg-indigo-700 text-white'
+                      : 'border-slate-200 bg-white text-indigo-700 hover:bg-indigo-50'
+                  }`}
+                >
+                  Supplementary (6969) ({qualityCounts.supplementary})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWarningsOnlyToggle((v) => !v)}
+                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors ${
+                    warningsOnlyToggle
+                      ? 'border-amber-600 bg-amber-600 text-white'
+                      : 'border-slate-200 bg-white text-amber-800 hover:bg-amber-50'
+                  }`}
+                >
+                  With Warnings ({qualityCounts.warnings})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setErrorsOnlyToggle((v) => !v)}
+                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors ${
+                    errorsOnlyToggle
+                      ? 'border-rose-700 bg-rose-700 text-white'
+                      : 'border-slate-200 bg-white text-rose-700 hover:bg-rose-50'
+                  }`}
+                >
+                  With Errors/Blocked ({qualityCounts.errors})
+                </button>
+              </div>
+
+              {hasActiveFilters && (
+                <button
+                  id="resetFormulaFiltersBtn"
+                  type="button"
+                  onClick={handleResetFilters}
+                  className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-bold text-slate-700 whitespace-nowrap"
+                >
+                  Reset Filters
                 </button>
               )}
             </div>
+
+            {/* Bulk Selection & View Controls Toolbar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span
+                  id="formulaSelectionCounterText"
+                  className="text-xs font-bold text-slate-700 font-mono tabular-nums mr-1"
+                >
+                  {resolution.effectiveFormulaIds.length}/{previewModel.totalFormulas} selected
+                  {isFilteredNarrowed && (
+                    <span className="text-slate-500 font-semibold">
+                      {' '}
+                      · showing {filteredItems.length}
+                    </span>
+                  )}
+                </span>
+                <button
+                  id="formulaSelectAllBtn"
+                  type="button"
+                  onClick={handleSelectAllValid}
+                  className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 whitespace-nowrap"
+                >
+                  Select All Valid
+                </button>
+                <button
+                  id="formulaDeselectAllBtn"
+                  type="button"
+                  onClick={handleDeselectAll}
+                  className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 whitespace-nowrap"
+                >
+                  Deselect All
+                </button>
+                <button
+                  id="formulaInvertSelectionBtn"
+                  type="button"
+                  onClick={handleInvertSelection}
+                  className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 whitespace-nowrap"
+                >
+                  Invert Selection
+                </button>
+                <button
+                  id="formulaSelectFilteredBtn"
+                  type="button"
+                  disabled={!isFilteredNarrowed || filteredItems.length === 0}
+                  onClick={handleSelectFiltered}
+                  className="px-2.5 py-1 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-[11px] font-semibold text-emerald-800 whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  Select Filtered ({filteredItems.length})
+                </button>
+                <button
+                  id="formulaDeselectFilteredBtn"
+                  type="button"
+                  disabled={!isFilteredNarrowed || filteredItems.length === 0}
+                  onClick={handleDeselectFiltered}
+                  className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  Deselect Filtered ({filteredItems.length})
+                </button>
+                {validSupplementaryIds.length > 0 && (
+                  <button
+                    id="formulaToggleSupplementaryBtn"
+                    type="button"
+                    onClick={handleToggleSupplementary}
+                    className="px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-[11px] font-semibold text-indigo-800 whitespace-nowrap"
+                  >
+                    {allSupplementarySelected ? 'Deselect' : 'Select'} Supplementary (
+                    {validSupplementaryIds.length})
+                  </button>
+                )}
+              </div>
+
+              {/* View Mode + Expand/Collapse Controls */}
+              <div className="flex items-center gap-1.5 shrink-0">
+                <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('compact')}
+                    className={`px-2 py-1 rounded-md text-[11px] font-semibold ${
+                      viewMode === 'compact'
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:bg-slate-200/70'
+                    }`}
+                  >
+                    Compact
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('detailed')}
+                    className={`px-2 py-1 rounded-md text-[11px] font-semibold ${
+                      viewMode === 'detailed'
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:bg-slate-200/70'
+                    }`}
+                  >
+                    Detailed
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleExpandAllVisible}
+                  disabled={filteredItems.length === 0}
+                  className="px-2 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 disabled:opacity-50"
+                >
+                  Expand All
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCollapseAll}
+                  disabled={expandedIds.size === 0}
+                  className="px-2 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 disabled:opacity-50"
+                >
+                  Collapse All
+                </button>
+              </div>
+            </div>
           </div>
 
-          {/* Selectable Formula List */}
+          {/* Selectable Formula List (DIV cards; checkbox bound ONLY to input + immediate title label) */}
           <div
             id="v120SelectableFormulaList"
-            className="divide-y divide-slate-200 border border-slate-200 rounded-xl max-h-[460px] overflow-y-auto bg-white"
+            className="divide-y divide-slate-200 border border-slate-200 rounded-xl max-h-[520px] overflow-y-auto bg-white"
           >
             {filteredItems.length === 0 ? (
-              <div className="p-8 text-center text-xs text-slate-500">
-                No formulas match &ldquo;{searchQuery}&rdquo;. Your existing selections (
-                {selectedFormulaIds.size}) are preserved.
+              <div className="p-8 text-center text-xs text-slate-500 space-y-2">
+                <div>
+                  No formulas match the active filters
+                  {searchQuery.trim() ? ` for "${searchQuery}"` : ''}. Your existing selections (
+                  {selectedFormulaIds.size}) are preserved.
+                </div>
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={handleResetFilters}
+                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700"
+                  >
+                    Reset All Filters
+                  </button>
+                )}
               </div>
             ) : (
               filteredItems.map((item) => {
+                const checkboxId = `v120-select-${item.formulaId}`;
                 const isExplicitlySelected = selectedFormulaIds.has(item.formulaId);
                 const mandatoryDep = mandatoryDepByFormulaId.get(item.formulaId);
                 const isChecked = isExplicitlySelected || Boolean(mandatoryDep);
+                const isExpanded = expandedIds.has(item.formulaId);
                 const pageRange =
                   item.sourcePageStart != null
                     ? item.sourcePageEnd && item.sourcePageEnd !== item.sourcePageStart
@@ -477,16 +1146,37 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
                       : `p. ${item.sourcePageStart}`
                     : '';
 
+                const prev = item.previousRecord;
+                const changedFields =
+                  item.diffStatus === 'updated' && prev
+                    ? {
+                        name: prev.name !== item.formulaName,
+                        latex: prev.latex !== item.displayLatex,
+                        conditions: (prev.conditions || '') !== (item.conditionsSummary || ''),
+                        topic: prev.topic !== item.topicName,
+                      }
+                    : null;
+                const hasVisibleFieldDiff = Boolean(
+                  changedFields &&
+                    (changedFields.name ||
+                      changedFields.latex ||
+                      changedFields.conditions ||
+                      changedFields.topic)
+                );
+
                 return (
-                  <label
+                  <div
                     key={item.formulaId}
                     data-formula-id={item.formulaId}
-                    className={`flex items-start gap-3 p-3.5 cursor-pointer transition-colors ${
-                      isChecked ? 'bg-white hover:bg-slate-50/80' : 'bg-slate-50/70 opacity-75 hover:opacity-100'
+                    className={`flex items-start gap-3 transition-colors ${
+                      viewMode === 'compact' ? 'p-2.5' : 'p-3.5'
+                    } ${
+                      isChecked ? 'bg-white' : 'bg-slate-50/70 opacity-80'
                     }`}
                   >
                     <div className="pt-0.5 shrink-0">
                       <input
+                        id={checkboxId}
                         type="checkbox"
                         checked={isChecked}
                         disabled={Boolean(mandatoryDep)}
@@ -497,105 +1187,250 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
                     </div>
 
                     <div className="flex-1 min-w-0 space-y-2">
-                      {/* Title Row & Status */}
-                      <div className="flex flex-wrap items-baseline justify-between gap-2">
-                        <div className="min-w-0">
-                          <span className="text-sm font-bold text-slate-900">
-                            {item.formulaName}
-                          </span>
-                          <span className="ml-2 font-mono text-[11px] text-slate-500">
+                      {/* Title Row, Status Badges & Inspect Button */}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <label
+                            htmlFor={checkboxId}
+                            className="text-sm font-bold text-slate-900 cursor-pointer hover:text-emerald-700 transition-colors"
+                            dangerouslySetInnerHTML={{
+                              __html: formatTextWithMath(item.formulaName),
+                            }}
+                          />
+                          <span className="font-mono text-[11px] text-slate-500 select-all">
                             {item.formulaId}
                           </span>
                           {item.isSupplementary && (
-                            <span className="ml-2 text-[11px] font-bold text-indigo-700">
-                              · Supplementary
+                            <span className="text-[11px] font-bold text-indigo-700">
+                              · Supplementary{item.sourcePageStart === 6969 ? ' (6969)' : ''}
                             </span>
                           )}
                           {mandatoryDep && (
-                            <span className="ml-2 text-[11px] font-bold text-sky-700">
+                            <span className="text-[11px] font-bold text-sky-700">
                               · Required dependency
                             </span>
                           )}
+                          {item.rowIssues.length > 0 && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-200">
+                              {item.rowIssues.length} error{item.rowIssues.length === 1 ? '' : 's'}
+                            </span>
+                          )}
+                          {item.rowWarnings.length > 0 && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
+                              {item.rowWarnings.length} warn
+                            </span>
+                          )}
                         </div>
-                        <div className="text-[11px] font-semibold text-slate-500 whitespace-nowrap">
-                          {item.diffStatus === 'new' && (
-                            <span className="text-emerald-700">New</span>
-                          )}
-                          {item.diffStatus === 'updated' && (
-                            <span className="text-sky-700">Update (FSRS preserved)</span>
-                          )}
-                          {item.diffStatus === 'unchanged' && (
-                            <span className="text-slate-500">Unchanged</span>
-                          )}
-                          {item.diffStatus === 'conflict' && (
-                            <span className="text-amber-700">Conflict</span>
-                          )}
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-[11px] font-semibold whitespace-nowrap">
+                            {item.diffStatus === 'new' && (
+                              <span className="text-emerald-700">New</span>
+                            )}
+                            {item.diffStatus === 'updated' && (
+                              <span className="text-sky-700">Update (FSRS preserved)</span>
+                            )}
+                            {item.diffStatus === 'unchanged' && (
+                              <span className="text-slate-500">Unchanged</span>
+                            )}
+                            {item.diffStatus === 'conflict' && (
+                              <span className="text-amber-700">Conflict</span>
+                            )}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleExpand(item.formulaId)}
+                            aria-expanded={isExpanded}
+                            className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold transition-colors ${
+                              isExpanded
+                                ? 'border-slate-800 bg-slate-800 text-white'
+                                : 'border-slate-300 bg-white hover:bg-slate-100 text-slate-700'
+                            }`}
+                          >
+                            {isExpanded ? 'Hide Details ▴' : 'Inspect Details ▾'}
+                          </button>
                         </div>
                       </div>
 
                       {/* Primary Rendered KaTeX Equation */}
                       <div
-                        className="py-2 px-3 rounded-lg bg-slate-50 border border-slate-200/80 overflow-x-auto text-slate-900"
+                        className={`rounded-lg bg-slate-50 border border-slate-200/80 overflow-x-auto text-slate-900 select-text ${
+                          viewMode === 'compact' ? 'py-1.5 px-2.5 text-sm' : 'py-2 px-3'
+                        }`}
                         dangerouslySetInnerHTML={{
                           __html: renderMath(item.displayLatex, false),
                         }}
                       />
 
-                      {/* Clean Unboxed Metadata Line */}
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600">
-                        <span>
-                          <strong className="font-semibold text-slate-700">Topic:</strong>{' '}
-                          {item.topicName}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          <strong className="font-semibold text-slate-700">Concept:</strong>{' '}
-                          {item.conceptName}
-                        </span>
-                        {item.familyName && (
-                          <>
+                      {/* Rendered Conditions Summary */}
+                      {(viewMode === 'detailed' || isExpanded) && item.conditionsSummary && (
+                        <div className="text-xs text-slate-600 flex flex-wrap items-baseline gap-1">
+                          <span className="font-semibold text-slate-700">Conditions:</span>
+                          <span
+                            dangerouslySetInnerHTML={{
+                              __html: formatTextWithMath(item.conditionsSummary),
+                            }}
+                          />
+                        </div>
+                      )}
+
+                      {/* Inline Old vs New Diff Block for Updated Formulas */}
+                      {item.diffStatus === 'updated' && prev && (viewMode === 'detailed' || isExpanded) && (
+                        <div className="rounded-lg border border-sky-200 bg-sky-50/60 p-2.5 space-y-1.5 text-[11px]">
+                          <div className="font-bold text-sky-900">
+                            Changes vs. Current Published Record (FSRS mastery preserved)
+                          </div>
+                          {hasVisibleFieldDiff && changedFields ? (
+                            <div className="space-y-1.5">
+                              {changedFields.name && (
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                  <div className="bg-rose-50/80 border border-rose-200 rounded px-2 py-1 text-rose-900">
+                                    <span className="font-bold uppercase text-[10px]">Old Name:</span>{' '}
+                                    <span
+                                      dangerouslySetInnerHTML={{
+                                        __html: formatTextWithMath(prev.name),
+                                      }}
+                                    />
+                                  </div>
+                                  <div className="bg-emerald-50/80 border border-emerald-200 rounded px-2 py-1 text-emerald-900">
+                                    <span className="font-bold uppercase text-[10px]">New Name:</span>{' '}
+                                    <span
+                                      dangerouslySetInnerHTML={{
+                                        __html: formatTextWithMath(item.formulaName),
+                                      }}
+                                    />
+                                  </div>
+                                </div>
+                              )}
+                              {changedFields.topic && (
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                  <div className="bg-rose-50/80 border border-rose-200 rounded px-2 py-1 text-rose-900">
+                                    <span className="font-bold uppercase text-[10px]">Old Topic:</span>{' '}
+                                    {prev.topic}
+                                  </div>
+                                  <div className="bg-emerald-50/80 border border-emerald-200 rounded px-2 py-1 text-emerald-900">
+                                    <span className="font-bold uppercase text-[10px]">New Topic:</span>{' '}
+                                    {item.topicName}
+                                  </div>
+                                </div>
+                              )}
+                              {changedFields.latex && (
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                  <div className="bg-rose-50/80 border border-rose-200 rounded px-2 py-1 text-rose-900 overflow-x-auto">
+                                    <div className="font-bold uppercase text-[10px] mb-0.5">Old LaTeX:</div>
+                                    <div
+                                      dangerouslySetInnerHTML={{
+                                        __html: renderMath(prev.latex, false),
+                                      }}
+                                    />
+                                    <div className="font-mono text-[10px] text-rose-700 mt-0.5 break-all">
+                                      {prev.latex}
+                                    </div>
+                                  </div>
+                                  <div className="bg-emerald-50/80 border border-emerald-200 rounded px-2 py-1 text-emerald-900 overflow-x-auto">
+                                    <div className="font-bold uppercase text-[10px] mb-0.5">New LaTeX:</div>
+                                    <div
+                                      dangerouslySetInnerHTML={{
+                                        __html: renderMath(item.displayLatex, false),
+                                      }}
+                                    />
+                                    <div className="font-mono text-[10px] text-emerald-700 mt-0.5 break-all">
+                                      {item.displayLatex}
+                                    </div>
+                                  </div>
+                                </div>
+                              )}
+                              {changedFields.conditions && (
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                  <div className="bg-rose-50/80 border border-rose-200 rounded px-2 py-1 text-rose-900">
+                                    <span className="font-bold uppercase text-[10px]">Old Conditions:</span>{' '}
+                                    <span
+                                      dangerouslySetInnerHTML={{
+                                        __html: prev.conditions
+                                          ? formatTextWithMath(prev.conditions)
+                                          : '—',
+                                      }}
+                                    />
+                                  </div>
+                                  <div className="bg-emerald-50/80 border border-emerald-200 rounded px-2 py-1 text-emerald-900">
+                                    <span className="font-bold uppercase text-[10px]">New Conditions:</span>{' '}
+                                    <span
+                                      dangerouslySetInnerHTML={{
+                                        __html: item.conditionsSummary
+                                          ? formatTextWithMath(item.conditionsSummary)
+                                          : '—',
+                                      }}
+                                    />
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="text-sky-800">
+                              Metadata, units, tags, page reference, or active status changed (inspect relational details below).
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Metadata & Counts (Hidden in Compact Mode unless expanded) */}
+                      {(viewMode === 'detailed' || isExpanded) && (
+                        <>
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600">
+                            <span>
+                              <strong className="font-semibold text-slate-700">Topic:</strong>{' '}
+                              {item.topicName}
+                            </span>
                             <span aria-hidden="true">·</span>
                             <span>
-                              <strong className="font-semibold text-slate-700">Family:</strong>{' '}
-                              {item.familyName}
+                              <strong className="font-semibold text-slate-700">Concept:</strong>{' '}
+                              {item.conceptName}
                             </span>
-                          </>
-                        )}
-                        {item.difficulty && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span>Difficulty: {item.difficulty}</span>
-                          </>
-                        )}
-                        {item.jeeRelevance && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span>JEE: {item.jeeRelevance}</span>
-                          </>
-                        )}
-                        {(item.sourceHandbook || pageRange) && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="text-slate-500">
-                              Source: {item.sourceHandbook}
-                              {pageRange ? ` (${pageRange})` : ''}
-                            </span>
-                          </>
-                        )}
-                      </div>
+                            {item.familyName && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>
+                                  <strong className="font-semibold text-slate-700">Family:</strong>{' '}
+                                  {item.familyName}
+                                </span>
+                              </>
+                            )}
+                            {item.difficulty && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>Difficulty: {item.difficulty}</span>
+                              </>
+                            )}
+                            {item.jeeRelevance && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>JEE: {item.jeeRelevance}</span>
+                              </>
+                            )}
+                            {(item.sourceHandbook || pageRange) && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-slate-500">
+                                  Source: {item.sourceHandbook}
+                                  {pageRange ? ` (${pageRange})` : ''}
+                                </span>
+                              </>
+                            )}
+                          </div>
 
-                      {/* Relational Child Counts + Dependency / Conflict Note */}
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-500 font-mono tabular-nums">
-                        <span>{item.componentCount} AST nodes</span>
-                        <span>·</span>
-                        <span>{item.constraintCount} constraints</span>
-                        <span>·</span>
-                        <span>{item.variableCount} variables</span>
-                        <span>·</span>
-                        <span>{item.distractorRuleCount} distractor rules</span>
-                        <span>·</span>
-                        <span>{item.keywordCount} keywords</span>
-                      </div>
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-500 font-mono tabular-nums">
+                            <span>{item.componentCount} AST nodes</span>
+                            <span>·</span>
+                            <span>{item.constraintCount} constraints</span>
+                            <span>·</span>
+                            <span>{item.variableCount} variables</span>
+                            <span>·</span>
+                            <span>{item.distractorRuleCount} distractor rules</span>
+                            <span>·</span>
+                            <span>{item.keywordCount} keywords</span>
+                          </div>
+                        </>
+                      )}
 
                       {mandatoryDep && (
                         <div className="text-[11px] font-medium text-sky-800 bg-sky-50 border border-sky-200 rounded-lg px-2.5 py-1">
@@ -608,8 +1443,206 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
                           {item.conflictReason}
                         </div>
                       )}
+
+                      {/* Expandable Relational Inspection Drawer */}
+                      {isExpanded && (
+                        <div className="mt-2 p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-3 text-[11px]">
+                          {/* Inline Row Issues & Warnings */}
+                          {(item.rowIssues.length > 0 || item.rowWarnings.length > 0) && (
+                            <div className="space-y-1">
+                              <div className="font-bold text-slate-800 uppercase text-[10px] tracking-wider">
+                                Row Validation Diagnostics
+                              </div>
+                              {item.rowIssues.map((err, i) => (
+                                <div
+                                  key={`err-${i}`}
+                                  className="px-2 py-1 rounded bg-rose-50 border border-rose-200 text-rose-900"
+                                >
+                                  <span className="font-mono font-bold">[{err.code}]</span>{' '}
+                                  <span className="font-semibold">
+                                    {err.sheet}
+                                    {err.row ? ` R${err.row}` : ''}
+                                    {err.column ? `.${err.column}` : ''}:
+                                  </span>{' '}
+                                  {err.message}
+                                </div>
+                              ))}
+                              {item.rowWarnings.map((w, i) => (
+                                <div
+                                  key={`warn-${i}`}
+                                  className="px-2 py-1 rounded bg-amber-50 border border-amber-200 text-amber-900"
+                                >
+                                  <span className="font-mono font-bold">[{w.code}]</span>{' '}
+                                  <span className="font-semibold">
+                                    {w.sheet}
+                                    {w.row ? ` R${w.row}` : ''}
+                                    {w.column ? `.${w.column}` : ''}:
+                                  </span>{' '}
+                                  {w.message}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Variables & Units */}
+                          <div className="space-y-1">
+                            <div className="font-bold text-slate-800 uppercase text-[10px] tracking-wider">
+                              Variables &amp; Units ({item.childPreview.variables.length})
+                            </div>
+                            {item.childPreview.variables.length === 0 ? (
+                              <div className="text-slate-500">No variable rows linked.</div>
+                            ) : (
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                                {item.childPreview.variables.map((v) => (
+                                  <div
+                                    key={v.variable_id}
+                                    className="px-2 py-1.5 rounded-lg bg-white border border-slate-200 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5"
+                                  >
+                                    <span
+                                      className="font-bold text-slate-900"
+                                      dangerouslySetInnerHTML={{
+                                        __html: renderMath(v.symbol_latex, false),
+                                      }}
+                                    />
+                                    <span className="font-semibold text-slate-700">
+                                      {v.symbol_name}
+                                    </span>
+                                    {v.units && (
+                                      <span className="font-mono text-[10px] px-1 py-0.2 rounded bg-slate-100 text-slate-600">
+                                        {v.units}
+                                      </span>
+                                    )}
+                                    {v.definition && (
+                                      <span
+                                        className="text-slate-500"
+                                        dangerouslySetInnerHTML={{
+                                          __html: `— ${formatTextWithMath(v.definition)}`,
+                                        }}
+                                      />
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* FPG-1.1 Constraints */}
+                          <div className="space-y-1">
+                            <div className="font-bold text-slate-800 uppercase text-[10px] tracking-wider">
+                              FPG-1.1 Constraints ({item.childPreview.constraints.length})
+                            </div>
+                            {item.childPreview.constraints.length === 0 ? (
+                              <div className="text-slate-500">No constraints defined.</div>
+                            ) : (
+                              <div className="space-y-1">
+                                {item.childPreview.constraints.map((c) => (
+                                  <div
+                                    key={c.constraint_id}
+                                    className="px-2 py-1.5 rounded-lg bg-white border border-slate-200 flex flex-wrap items-center gap-x-2 gap-y-0.5"
+                                  >
+                                    <span
+                                      className="font-bold text-indigo-800"
+                                      dangerouslySetInnerHTML={{
+                                        __html: renderMath(c.target_symbol_latex, false),
+                                      }}
+                                    />
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">
+                                      {c.constraint_type}
+                                    </span>
+                                    <span className="font-mono text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                                      {c.machine_expression || '—'}
+                                    </span>
+                                    {c.expression_latex && (
+                                      <span
+                                        className="text-slate-700"
+                                        dangerouslySetInnerHTML={{
+                                          __html: formatTextWithMath(c.expression_latex),
+                                        }}
+                                      />
+                                    )}
+                                    {c.is_active === 'FALSE' && (
+                                      <span className="text-[10px] font-bold text-slate-400">
+                                        (inactive)
+                                      </span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* AST Components */}
+                          <div className="space-y-1">
+                            <div className="font-bold text-slate-800 uppercase text-[10px] tracking-wider">
+                              AST Components ({item.childPreview.components.length})
+                            </div>
+                            {item.childPreview.components.length === 0 ? (
+                              <div className="text-slate-500">No AST component rows.</div>
+                            ) : (
+                              <div className="flex flex-wrap gap-1.5">
+                                {item.childPreview.components.map((cmp) => (
+                                  <div
+                                    key={cmp.component_id}
+                                    className="px-2 py-1 rounded-lg bg-white border border-slate-200 flex items-center gap-1.5"
+                                  >
+                                    <span className="font-mono text-[10px] text-slate-400">
+                                      {cmp.component_id}
+                                    </span>
+                                    <span className="text-[10px] font-bold text-slate-700">
+                                      {cmp.component_role}
+                                    </span>
+                                    <span className="font-mono text-slate-900">
+                                      {cmp.component_latex}
+                                    </span>
+                                    {cmp.cloze_eligible === 'TRUE' && (
+                                      <span className="text-[9px] font-bold px-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                        cloze
+                                      </span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Distractor Rules */}
+                          <div className="space-y-1">
+                            <div className="font-bold text-slate-800 uppercase text-[10px] tracking-wider">
+                              Distractor Rules ({item.childPreview.distractorRules.length})
+                            </div>
+                            {item.childPreview.distractorRules.length === 0 ? (
+                              <div className="text-slate-500">No explicit distractor rules linked.</div>
+                            ) : (
+                              <div className="space-y-1">
+                                {item.childPreview.distractorRules.map((dr) => (
+                                  <div
+                                    key={dr.distractor_rule_id}
+                                    className="px-2 py-1.5 rounded-lg bg-white border border-slate-200 flex flex-wrap items-center gap-x-2 gap-y-0.5"
+                                  >
+                                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-purple-50 text-purple-800 border border-purple-200">
+                                      {dr.mutation_type}
+                                    </span>
+                                    <span className="font-mono text-rose-700">
+                                      {dr.target_token_latex || '∅'}
+                                    </span>
+                                    <span className="text-slate-400">→</span>
+                                    <span className="font-mono text-emerald-800">
+                                      {dr.replacement_token_latex || '∅'}
+                                    </span>
+                                    {dr.constraint_guard_expr && (
+                                      <span className="font-mono text-[10px] text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded">
+                                        guard: {dr.constraint_guard_expr}
+                                      </span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  </label>
+                  </div>
                 );
               })
             )}
@@ -673,7 +1706,11 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
             </p>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <div
+            className={`grid grid-cols-2 gap-2.5 ${
+              resolution.removedFormulaIds.length > 0 ? 'sm:grid-cols-5' : 'sm:grid-cols-4'
+            }`}
+          >
             <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50/50">
               <div className="text-[11px] font-medium text-emerald-800">New Inserts</div>
               <div className="text-xl font-extrabold text-emerald-900 font-mono tabular-nums">
@@ -698,7 +1735,42 @@ export const UnifiedFormulaSelectionPanel: React.FC<UnifiedFormulaSelectionPanel
                 {activeDiff.conflictCount}
               </div>
             </div>
+            {resolution.removedFormulaIds.length > 0 && (
+              <div
+                id="v120RemovedDeactivatedCard"
+                className="p-3 rounded-xl border border-rose-200 bg-rose-50/60 col-span-2 sm:col-span-1"
+              >
+                <div className="text-[11px] font-medium text-rose-800">
+                  Removed / Deactivated (FSRS Kept)
+                </div>
+                <div className="text-xl font-extrabold text-rose-900 font-mono tabular-nums">
+                  {resolution.removedFormulaIds.length}
+                </div>
+              </div>
+            )}
           </div>
+
+          {resolution.removedFormulaIds.length > 0 && (
+            <details className="p-3 rounded-xl bg-rose-50/60 border border-rose-200 text-xs">
+              <summary className="cursor-pointer font-bold text-rose-900 select-none">
+                {resolution.removedFormulaIds.length} formula(s) removed from Sheet will be softly
+                deactivated (FSRS progress preserved)
+              </summary>
+              <ul className="mt-2 space-y-1 text-[11px] text-rose-900">
+                {resolution.removedFormulaIds.map((fid) => {
+                  const rec = existingFormulaById.get(fid);
+                  return (
+                    <li key={fid} className="font-mono">
+                      <span className="font-bold">{fid}</span>
+                      {rec ? (
+                        <span className="font-sans text-rose-800"> — {rec.name}</span>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            </details>
+          )}
 
           <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/70 space-y-1.5 text-xs text-slate-700">
             <div className="font-bold text-slate-900">Package Integrity Verified</div>

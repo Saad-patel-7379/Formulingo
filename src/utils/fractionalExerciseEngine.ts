@@ -268,6 +268,52 @@ export function buildFractionalQuestionSpec(
   const numSeg = segmentFormulaIntoTiles(candidate.numeratorLatex);
   const denSeg = segmentFormulaIntoTiles(candidate.denominatorLatex);
 
+  const filterNonEquivalentDistractors = (
+    solutionTiles: string[],
+    distractors: string[],
+    targetLatex: string
+  ): string[] => {
+    const filtered: string[] = [];
+    for (const d of distractors) {
+      // If the solution is a single tile, ensure a distractor tile is not mathematically equivalent to the target
+      if (solutionTiles.length === 1 && MathValidator.validateTilerAnswer(d, targetLatex)) {
+        continue;
+      }
+      filtered.push(d);
+    }
+    return filtered;
+  };
+
+  const numDistractorsRaw = generateContextualTileDistractors(
+    numSeg.solutionTiles,
+    3,
+    denSeg.solutionTiles
+  );
+  const numDistractors = filterNonEquivalentDistractors(
+    numSeg.solutionTiles,
+    numDistractorsRaw,
+    candidate.numeratorLatex
+  );
+  const numeratorTokens = shuffleTileBankDeterministic(
+    [...numSeg.solutionTiles, ...(numDistractors.length >= 2 ? numDistractors : numSeg.distractorTiles)],
+    `${rec.id}:num:${candidate.numeratorLatex}`
+  );
+
+  const denDistractorsRaw = generateContextualTileDistractors(
+    denSeg.solutionTiles,
+    3,
+    numSeg.solutionTiles
+  );
+  const denDistractors = filterNonEquivalentDistractors(
+    denSeg.solutionTiles,
+    denDistractorsRaw,
+    candidate.denominatorLatex
+  );
+  const denominatorTokens = shuffleTileBankDeterministic(
+    [...denSeg.solutionTiles, ...(denDistractors.length >= 2 ? denDistractors : denSeg.distractorTiles)],
+    `${rec.id}:den:${candidate.denominatorLatex}`
+  );
+
   // Build combined token bank for `fill_both` preserving exact duplicate multiplicities
   // across BOTH numerator and denominator!
   const allSolutionTiles = [...numSeg.solutionTiles, ...denSeg.solutionTiles];
@@ -284,8 +330,8 @@ export function buildFractionalQuestionSpec(
     numeratorLatex: candidate.numeratorLatex,
     denominatorLatex: candidate.denominatorLatex,
     suffixLatex: candidate.suffixLatex,
-    numeratorTokens: numSeg.bankTokens,
-    denominatorTokens: denSeg.bankTokens,
+    numeratorTokens,
+    denominatorTokens,
     combinedTokens,
   };
 }

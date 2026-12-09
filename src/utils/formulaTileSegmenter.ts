@@ -1229,7 +1229,13 @@ export function segmentFormulaIntoTiles(latex: string): SegmentedFormulaTiles {
 
   const nodes = scanMathematicalNodes(cleaned);
   if (nodes.length === 0) {
-    return { solutionTiles: [cleaned], distractorTiles: [], bankTokens: [cleaned] };
+    const fallbackSolution = [cleaned];
+    const fallbackDistractors = generateContextualTileDistractors(fallbackSolution, 3);
+    return {
+      solutionTiles: fallbackSolution,
+      distractorTiles: fallbackDistractors,
+      bankTokens: shuffleTileBankDeterministic([...fallbackSolution, ...fallbackDistractors], cleaned),
+    };
   }
 
   // Split at clause boundaries (where a node ends with `,` or `;` or `, \quad` or `, \ `)
@@ -1395,29 +1401,103 @@ export function isValidMathematicalTile(tile: string): boolean {
   return true;
 }
 
+function normalizeTileComparisonKey(tile: string): string {
+  return formatTileForDisplay(tile)
+    .replace(/\\left|\\right/g, '')
+    .replace(/\s+/g, '')
+    .replace(/\^\{([a-zA-Z0-9])\}/g, '^$1')
+    .replace(/_\{([a-zA-Z0-9])\}/g, '_$1')
+    .replace(/^\+/, '');
+}
+
+function readBalancedGroupAt(str: string, openIdx: number): { content: string; endIdx: number } | null {
+  if (str[openIdx] !== '{') return null;
+  let depth = 0;
+  for (let i = openIdx; i < str.length; i++) {
+    if (str[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (str[i] === '{') depth++;
+    else if (str[i] === '}') {
+      depth--;
+      if (depth === 0) {
+        return { content: str.slice(openIdx + 1, i), endIdx: i };
+      }
+    }
+  }
+  return null;
+}
+
+function mutateIndexExpression(expr: string): string[] {
+  const s = expr.trim();
+  const out: string[] = [];
+  if (!s) return out;
+
+  if (/^-?\d+$/.test(s)) {
+    const n = parseInt(s, 10);
+    out.push(String(n + 1));
+    if (n > 0) out.push(String(n - 1));
+    else out.push(String(n - 1));
+    return out;
+  }
+  if (s.includes('-1')) {
+    out.push(s.replace('-1', ''), s.replace('-1', '+1'));
+  } else if (s.includes('+1')) {
+    out.push(s.replace('+1', ''), s.replace('+1', '-1'));
+  } else if (s.includes('-')) {
+    out.push(s.replace('-', '+'), `${s}+1`, `${s}-1`);
+  } else if (s.includes('+')) {
+    out.push(s.replace('+', '-'));
+  } else if (/^2([a-zA-Z])$/.test(s)) {
+    const v = s.slice(1);
+    out.push(`${s}-1`, `${s}+1`, v);
+  } else if (/^[a-zA-Z]$/.test(s)) {
+    out.push(`${s}-1`, `${s}+1`, `2${s}`);
+  }
+  return out.map((x) => x.trim()).filter((x) => x && x !== s);
+}
+
 /**
  * Generates structurally plausible, mathematically well-formed distractor tiles
  * that match the visual granularity and notation of the correct tiles.
+ *
+ * Guarantees at least `minRequired` distinct, valid distractor tiles whenever
+ * `correctTiles` is non-empty so tile-builder banks never degrade to a 1-tile bank.
  */
 export function generateContextualTileDistractors(
   correctTiles: string[],
-  maxDistractors = 3
+  maxDistractors = 3,
+  extraContextTiles: string[] = []
 ): string[] {
-  const correctSet = new Set(correctTiles.map((t) => t.trim()));
+  const cleanCorrectTiles = correctTiles.map((t) => formatTileForDisplay(t)).filter(Boolean);
+  if (cleanCorrectTiles.length === 0 || maxDistractors <= 0) {
+    return [];
+  }
+
+  const minRequired = Math.min(maxDistractors, cleanCorrectTiles.length === 1 ? 3 : 2);
+  const correctKeys = new Set(cleanCorrectTiles.map((t) => normalizeTileComparisonKey(t)));
   const candidates: string[] = [];
 
-  for (const tile of correctTiles) {
-    const t = tile.trim();
+  for (const rawTile of cleanCorrectTiles) {
+    const t = rawTile.trim();
     if (!t || isOperatorTile(t)) continue;
 
-    // 1. Sign/operation mutations inside compound tiles (e.g. `1 + \tan^2 A` -> `1 - \tan^2 A`, `(\cos \theta + i\sin \theta)` -> `(\cos \theta - i\sin \theta)`)
+    // 1. Sign/operation mutations inside compound tiles
+    if (t.includes('\\pm')) {
+      candidates.push(t.replace(/\\pm/g, '\\mp'), t.replace(/\\pm/g, '+'), t.replace(/\\pm/g, '-'));
+    } else if (t.includes('\\mp')) {
+      candidates.push(t.replace(/\\mp/g, '\\pm'), t.replace(/\\mp/g, '-'), t.replace(/\\mp/g, '+'));
+    }
     if (t.includes('+')) {
       candidates.push(t.replace('+', '-'));
     } else if (t.includes('-') && !t.startsWith('-')) {
       candidates.push(t.replace('-', '+'));
+    } else if (t.startsWith('-') && t.length > 1) {
+      candidates.push(t.slice(1).trim());
     }
 
-    // 2. Trigonometric pair swaps (`\sin` <-> `\cos`, `\tan` <-> `\cot`)
+    // 2. Trigonometric & hyperbolic pair swaps
     if (/\\sin(?![a-zA-Z])/.test(t)) {
       candidates.push(t.replace(/\\sin(?![a-zA-Z])/g, '\\cos'));
     } else if (/\\cos(?![a-zA-Z])/.test(t)) {
@@ -1425,9 +1505,21 @@ export function generateContextualTileDistractors(
     }
     if (/\\tan(?![a-zA-Z])/.test(t)) {
       candidates.push(t.replace(/\\tan(?![a-zA-Z])/g, '\\cot'));
+    } else if (/\\cot(?![a-zA-Z])/.test(t)) {
+      candidates.push(t.replace(/\\cot(?![a-zA-Z])/g, '\\tan'));
+    }
+    if (/\\sec(?![a-zA-Z])/.test(t)) {
+      candidates.push(t.replace(/\\sec(?![a-zA-Z])/g, '\\csc'));
+    } else if (/\\csc(?![a-zA-Z])/.test(t)) {
+      candidates.push(t.replace(/\\csc(?![a-zA-Z])/g, '\\sec'));
+    }
+    if (/\\sinh(?![a-zA-Z])/.test(t)) {
+      candidates.push(t.replace(/\\sinh(?![a-zA-Z])/g, '\\cosh'));
+    } else if (/\\cosh(?![a-zA-Z])/.test(t)) {
+      candidates.push(t.replace(/\\cosh(?![a-zA-Z])/g, '\\sinh'));
     }
 
-    // 3. Set operator swaps (`\cup` <-> `\cap`, `\subset` <-> `\supset`, `\forall` <-> `\exists`, `\in` <-> `\notin`)
+    // 3. Set, logic & big-operator swaps
     if (t.includes('\\cup')) {
       candidates.push(t.replace(/\\cup(?![a-zA-Z])/g, '\\cap'));
     } else if (t.includes('\\cap')) {
@@ -1438,8 +1530,18 @@ export function generateContextualTileDistractors(
     } else if (/\\in(?![a-zA-Z])/.test(t)) {
       candidates.push(t.replace(/\\in(?![a-zA-Z])/g, '\\notin'));
     }
+    if (/\\sum(?![a-zA-Z])/.test(t)) {
+      candidates.push(t.replace(/\\sum(?![a-zA-Z])/g, '\\prod'));
+    } else if (/\\prod(?![a-zA-Z])/.test(t)) {
+      candidates.push(t.replace(/\\prod(?![a-zA-Z])/g, '\\sum'));
+    }
+    if (/\\ln(?![a-zA-Z])/.test(t)) {
+      candidates.push(t.replace(/\\ln(?![a-zA-Z])/g, '\\log'));
+    } else if (/\\log(?![a-zA-Z])/.test(t)) {
+      candidates.push(t.replace(/\\log(?![a-zA-Z])/g, '\\ln'));
+    }
 
-    // 4. Interval boundary & infinity variations (`[0, \infty)` -> `(0, \infty)`, `(-\infty, \infty)`)
+    // 4. Interval boundary & infinity variations
     if (t.includes('\\infty')) {
       if (t.startsWith('[0,')) {
         candidates.push(t.replace(/^\[0,/, '(0,'));
@@ -1451,42 +1553,299 @@ export function generateContextualTileDistractors(
       }
     }
 
-    // 5. Exponent / coefficient variations (`^2` <-> `^3`, `2` <-> `4`, `\frac{1}{2}` <-> `\frac{1}{3}`)
-    if (t.includes('^2')) {
-      candidates.push(t.replace(/\^2/g, '^3'));
-    } else if (t.includes('^3')) {
-      candidates.push(t.replace(/\^3/g, '^2'));
+    // 5. Binomial coefficients (\binom{A}{B}, \dbinom, \tbinom)
+    const binomIdx = t.search(/\\(?:d|t)?binom\s*\{/);
+    if (binomIdx !== -1) {
+      const openA = t.indexOf('{', binomIdx);
+      const grpA = readBalancedGroupAt(t, openA);
+      if (grpA) {
+        const openB = t.indexOf('{', grpA.endIdx + 1);
+        const grpB = openB !== -1 ? readBalancedGroupAt(t, openB) : null;
+        if (grpB) {
+          const prefix = t.slice(0, binomIdx);
+          const suffix = t.slice(grpB.endIdx + 1);
+          const cmd = t.slice(binomIdx, openA).trim();
+          for (const altB of mutateIndexExpression(grpB.content)) {
+            candidates.push(`${prefix}${cmd}{${grpA.content}}{${altB}}${suffix}`);
+          }
+          for (const altA of mutateIndexExpression(grpA.content)) {
+            candidates.push(`${prefix}${cmd}{${altA}}{${grpB.content}}${suffix}`);
+          }
+        }
+      }
     }
 
-    if (t === '\\frac{1}{2}') {
-      candidates.push('\\frac{1}{3}', '2');
-    } else if (t.startsWith('\\frac{')) {
-      if (t.includes('2')) {
-        candidates.push(t.replace('2', '4'));
-      } else if (t.includes('4')) {
-        candidates.push(t.replace('4', '2'));
+    // 6. Combinatorics notation ({}^{n}C_r, {}^nC_r, ^nC_r, {}^nP_r)
+    if (/(?:\{\})?\^\{?[a-zA-Z0-9+-]+\}?[CP]_\{?[a-zA-Z0-9+-]+\}?/.test(t)) {
+      candidates.push(
+        t.replace(/([CP])_/, (_, letter) => `${letter === 'C' ? 'P' : 'C'}_`)
+      );
+      candidates.push(
+        t.replace(/_\{([^{}]+)\}/, (_, sub) => {
+          const alts = mutateIndexExpression(sub);
+          return alts[0] ? `_{${alts[0]}}` : `_{${sub}+1}`;
+        })
+      );
+      candidates.push(
+        t.replace(/_([a-zA-Z0-9])(?![a-zA-Z0-9{])/, (_, sub) => {
+          const alts = mutateIndexExpression(sub);
+          return alts[0] ? `_{${alts[0]}}` : `_{${sub}+1}`;
+        })
+      );
+    }
+
+    // 7. Factorials (n!, r!, (n-r)!, 2n!, (2n)!)
+    if (t.includes('!')) {
+      const simpleFact = t.match(/^([a-zA-Z])!$/);
+      if (simpleFact) {
+        const v = simpleFact[1];
+        candidates.push(`(${v}-1)!`, `(${v}+1)!`, v, `2${v}!`);
+      } else {
+        // Drop factorial or shift inner expression
+        candidates.push(t.replace(/!/g, ''));
+        const parenFact = t.match(/^\(([^()]+)\)!$/);
+        if (parenFact) {
+          const inner = parenFact[1].trim();
+          for (const alt of mutateIndexExpression(inner)) {
+            candidates.push(`(${alt})!`);
+          }
+        } else {
+          candidates.push(t.replace(/([a-zA-Z])!/, '($1-1)!'));
+          candidates.push(t.replace(/([a-zA-Z])!/, '($1+1)!'));
+        }
+      }
+    }
+
+    // 8. Radicals (\sqrt{...})
+    const sqrtIdx = t.indexOf('\\sqrt{');
+    if (sqrtIdx !== -1) {
+      const grp = readBalancedGroupAt(t, sqrtIdx + 5);
+      if (grp && grp.content.trim()) {
+        const prefix = t.slice(0, sqrtIdx);
+        const suffix = t.slice(grp.endIdx + 1);
+        const inner = grp.content.trim();
+        candidates.push(`${prefix}${inner}${suffix}`);
+        if (inner.includes('+')) {
+          candidates.push(`${prefix}\\sqrt{${inner.replace('+', '-')}}${suffix}`);
+        } else if (inner.includes('-')) {
+          candidates.push(`${prefix}\\sqrt{${inner.replace('-', '+')}}${suffix}`);
+        } else {
+          candidates.push(`${prefix}\\sqrt{2${inner}}${suffix}`);
+        }
+        if (!prefix && !suffix) {
+          candidates.push(`\\frac{1}{\\sqrt{${inner}}}`);
+        }
+      }
+    }
+
+    // 9. Fractions inside a tile (\frac{num}{den})
+    const fracIdx = t.search(/\\(?:d|t|c)?frac\s*\{/);
+    if (fracIdx !== -1) {
+      const openN = t.indexOf('{', fracIdx);
+      const grpN = readBalancedGroupAt(t, openN);
+      if (grpN) {
+        const openD = t.indexOf('{', grpN.endIdx + 1);
+        const grpD = openD !== -1 ? readBalancedGroupAt(t, openD) : null;
+        if (grpD) {
+          const prefix = t.slice(0, fracIdx);
+          const suffix = t.slice(grpD.endIdx + 1);
+          const num = grpN.content.trim();
+          const den = grpD.content.trim();
+          if (num !== den && num !== '1') {
+            candidates.push(`${prefix}\\frac{${den}}{${num}}${suffix}`);
+          } else if (num === '1') {
+            candidates.push(`${prefix}\\frac{2}{${den}}${suffix}`);
+            candidates.push(`${prefix}${den}${suffix}`);
+          }
+          if (den.includes('2')) {
+            candidates.push(`${prefix}\\frac{${num}}{${den.replace('2', '4')}}${suffix}`);
+          } else if (den.includes('4')) {
+            candidates.push(`${prefix}\\frac{${num}}{${den.replace('4', '2')}}${suffix}`);
+          } else if (/^\d+$/.test(den)) {
+            const dn = parseInt(den, 10);
+            candidates.push(`${prefix}\\frac{${num}}{${dn === 2 ? 3 : dn + 1}}${suffix}`);
+          } else {
+            candidates.push(`${prefix}\\frac{${num}}{2${den}}${suffix}`);
+          }
+          if (!prefix && !t.startsWith('-')) {
+            candidates.push(`-${t}`);
+          }
+        }
+      }
+    }
+
+    // 10. General exponents (^2, ^3, ^n, ^{n-1}, ^{n+1}, ^{2n}, ^{i\theta}, etc.)
+    const bracedExpMatch = t.match(/\^\{([^{}]+)\}/);
+    if (bracedExpMatch) {
+      const expBody = bracedExpMatch[1].trim();
+      for (const altExp of mutateIndexExpression(expBody)) {
+        const formatted = altExp.length > 1 ? `^{${altExp}}` : `^${altExp}`;
+        candidates.push(t.replace(bracedExpMatch[0], formatted));
+      }
+      if (expBody.startsWith('-')) {
+        candidates.push(t.replace(bracedExpMatch[0], `^{${expBody.slice(1)}}`));
+      } else {
+        candidates.push(t.replace(bracedExpMatch[0], `^{-${expBody}}`));
+      }
+    } else {
+      const singleExpMatch = t.match(/\^([a-zA-Z0-9])(?![a-zA-Z0-9{])/);
+      if (singleExpMatch) {
+        const expChar = singleExpMatch[1];
+        if (expChar === '2') {
+          candidates.push(t.replace('^2', '^3'), t.replace('^2', ''));
+        } else if (expChar === '3') {
+          candidates.push(t.replace('^3', '^2'), t.replace('^3', '^4'));
+        } else {
+          for (const altExp of mutateIndexExpression(expChar)) {
+            const formatted = altExp.length > 1 ? `^{${altExp}}` : `^${altExp}`;
+            candidates.push(t.replace(singleExpMatch[0], formatted));
+          }
+        }
+      }
+    }
+
+    // 11. Subscripts (_r, _n, _{r+1}, _{n-1}, _0, _1, etc.)
+    const bracedSubMatch = t.match(/_\{([^{}]+)\}/);
+    if (bracedSubMatch) {
+      const subBody = bracedSubMatch[1].trim();
+      for (const altSub of mutateIndexExpression(subBody)) {
+        const formatted = altSub.length > 1 ? `_{${altSub}}` : `_${altSub}`;
+        candidates.push(t.replace(bracedSubMatch[0], formatted));
+      }
+    } else {
+      const singleSubMatch = t.match(/_([a-zA-Z0-9])(?![a-zA-Z0-9{])/);
+      if (singleSubMatch) {
+        const subChar = singleSubMatch[1];
+        for (const altSub of mutateIndexExpression(subChar)) {
+          const formatted = altSub.length > 1 ? `_{${altSub}}` : `_${altSub}`;
+          candidates.push(t.replace(singleSubMatch[0], formatted));
+        }
+      }
+    }
+
+    // 12. Pure numeric constants (0, 1, 2, 3, 6, 12, -1, etc.)
+    if (/^-?\d+$/.test(t)) {
+      const n = parseInt(t, 10);
+      if (n === 0) {
+        candidates.push('1', '-1', '2');
+      } else if (n === 1) {
+        candidates.push('0', '2', '-1');
+      } else if (n === -1) {
+        candidates.push('1', '0', '-2');
+      } else if (n === 2) {
+        candidates.push('1', '4', '3');
+      } else if (n === 6) {
+        candidates.push('2', '3', '4');
+      } else if (n > 0) {
+        candidates.push(String(n + 1), String(Math.max(1, n - 1)), String(n * 2), String(-n));
+      } else {
+        candidates.push(String(-n), String(n - 1), String(n + 1));
+      }
+    }
+
+    // 13. Leading integer coefficient + expression (e.g., 2a, 2n, 4\pi\varepsilon_0, 3x)
+    const leadCoeffMatch = t.match(/^(-?)(\d+)\s*([a-zA-Z\\(].*)$/);
+    if (leadCoeffMatch) {
+      const sign = leadCoeffMatch[1];
+      const coeff = parseInt(leadCoeffMatch[2], 10);
+      const rest = leadCoeffMatch[3].trim();
+      if (rest) {
+        candidates.push(`${sign}${rest}`);
+        if (coeff === 2) {
+          candidates.push(`${sign}4${rest}`, `${sign}3${rest}`);
+        } else if (coeff > 2 && coeff % 2 === 0) {
+          candidates.push(`${sign}${coeff / 2}${rest}`, `${sign}${coeff * 2}${rest}`);
+        } else {
+          candidates.push(`${sign}${coeff + 1}${rest}`, `${sign}${coeff * 2}${rest}`);
+        }
+        candidates.push(sign === '-' ? `${coeff}${rest}` : `-${coeff}${rest}`);
+      }
+    }
+
+    // 14. Single variable, Greek letter, or short monomial (e.g. x, n, r, k, a, \pi, \theta, ab, RT)
+    if (/^[a-zA-Z]$/.test(t)) {
+      if (t === 'n' || t === 'r' || t === 'k' || t === 'm') {
+        candidates.push(`${t}-1`, `${t}+1`, `2${t}`, `${t}^2`);
+      } else {
+        candidates.push(`2${t}`, `${t}^2`, `-${t}`, `\\frac{1}{${t}}`);
+      }
+    } else if (/^\\(?:pi|theta|alpha|beta|gamma|omega|phi|lambda|mu|sigma|Delta|varepsilon)$/.test(t)) {
+      candidates.push(`2${t}`, `\\frac{${t}}{2}`, `-${t}`, `${t}^2`);
+    } else if (/^[a-zA-Z]{2,3}$/.test(t)) {
+      candidates.push(`2${t}`, `-${t}`, `${t}^2`, `${t[0]}+${t.slice(1)}`);
+    } else if (/^\|[^|]+\|$/.test(t)) {
+      const inner = t.slice(1, -1).trim();
+      if (inner) {
+        candidates.push(inner, `-${t}`, `${t}^2`);
       }
     }
   }
 
-  // Add operator distractors only if the correct tiles actually use operators
-  if (correctSet.has('+')) candidates.push('-');
-  else if (correctSet.has('-')) candidates.push('+');
-  if (correctSet.has('\\cup')) candidates.push('\\cap');
-  else if (correctSet.has('\\cap')) candidates.push('\\cup');
-  if (correctSet.has('\\le')) candidates.push('\\ge');
-  else if (correctSet.has('\\ge')) candidates.push('\\le');
+  // Add operator distractors if the correct tiles actually use operators
+  const correctExactSet = new Set(cleanCorrectTiles);
+  if (correctExactSet.has('+')) candidates.push('-');
+  else if (correctExactSet.has('-')) candidates.push('+');
+  if (correctExactSet.has('\\cup')) candidates.push('\\cap');
+  else if (correctExactSet.has('\\cap')) candidates.push('\\cup');
+  if (correctExactSet.has('\\le')) candidates.push('\\ge');
+  else if (correctExactSet.has('\\ge')) candidates.push('\\le');
+
+  // Include plausible sibling context tiles (e.g. from the other part of a fraction)
+  for (const ctx of extraContextTiles) {
+    const cleanCtx = formatTileForDisplay(ctx);
+    if (cleanCtx && !isOperatorTile(cleanCtx)) {
+      candidates.push(cleanCtx);
+    }
+  }
 
   const uniqueDistractors: string[] = [];
-  const seen = new Set<string>(correctSet);
+  const seenKeys = new Set<string>(correctKeys);
+
+  const tryAccept = (rawCand: string): boolean => {
+    const cleanCand = formatTileForDisplay(rawCand);
+    if (!cleanCand) return false;
+    if (!isValidMathematicalTile(cleanCand)) return false;
+    const key = normalizeTileComparisonKey(cleanCand);
+    if (!key || seenKeys.has(key)) return false;
+    seenKeys.add(key);
+    uniqueDistractors.push(cleanCand);
+    return true;
+  };
 
   for (const cand of candidates) {
-    const cleanCand = cand.trim();
-    if (!cleanCand || seen.has(cleanCand)) continue;
-    if (!isValidMathematicalTile(cleanCand)) continue;
-    seen.add(cleanCand);
-    uniqueDistractors.push(cleanCand);
+    tryAccept(cand);
     if (uniqueDistractors.length >= maxDistractors) break;
+  }
+
+  // Guaranteed floor: never return fewer than `minRequired` distractors for any non-empty formula
+  if (uniqueDistractors.length < minRequired) {
+    const anchor =
+      cleanCorrectTiles.find((t) => !isOperatorTile(t)) || cleanCorrectTiles[0];
+    const structuralFallbacks: string[] = [];
+    if (anchor) {
+      if (anchor.startsWith('-')) {
+        structuralFallbacks.push(anchor.slice(1).trim());
+      } else {
+        structuralFallbacks.push(`-${anchor}`);
+      }
+      if (!/^\d/.test(anchor) && !anchor.startsWith('-')) {
+        structuralFallbacks.push(`2${anchor}`);
+      }
+      if (!anchor.includes('^') && anchor.length <= 14) {
+        structuralFallbacks.push(
+          /^[a-zA-Z\\][a-zA-Z0-9_]*$/.test(anchor) ? `${anchor}^2` : `(${anchor})^2`
+        );
+      }
+      if (anchor.length <= 18 && !isOperatorTile(anchor)) {
+        structuralFallbacks.push(`${anchor} + 1`, `${anchor} - 1`, `\\frac{1}{${anchor}}`);
+      }
+    }
+    structuralFallbacks.push('1', '2', '0', '-1');
+
+    for (const fb of structuralFallbacks) {
+      if (uniqueDistractors.length >= minRequired) break;
+      tryAccept(fb);
+    }
   }
 
   return uniqueDistractors;

@@ -64,8 +64,8 @@ service cloud.firestore {
       && (!('equivalentForms' in data) || (data.equivalentForms is list && data.equivalentForms.size() <= 10 && (data.equivalentForms.size() == 0 || (data.equivalentForms[0] is string && data.equivalentForms[0].size() <= 1000))))
       && (!('tags' in data) || (data.tags is list && data.tags.size() <= 15 && (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() <= 64))))
       && data.isShortcut is bool
-      && data.bookPage is int && data.bookPage >= 0 && data.bookPage <= 5000
-      && data.pdfPage is int && data.pdfPage >= 0 && data.pdfPage <= 5000
+      && data.bookPage is int && data.bookPage >= 0 && data.bookPage <= 9999
+      && data.pdfPage is int && data.pdfPage >= 0 && data.pdfPage <= 9999
       && (data.confidence is int || data.confidence is float) && data.confidence >= 0 && data.confidence <= 1
       && data.verificationStatus is string && data.verificationStatus in ['verified', 'needs_review', 'disputed']
       && (!('flagReason' in data) || (data.flagReason is string && data.flagReason.size() <= 1000))
@@ -254,7 +254,8 @@ service cloud.firestore {
         'chapterId', 'schemaVersion', 'contentVersion', 'subject', 'chapterName',
         'sourceHandbook', 'sourceFilename', 'extractionDate', 'validationStatus',
         'publishState', 'idempotencyKey', 'chunkCount', 'entityCounts',
-        'publishedFormulaIds', 'updatedByUid', 'createdAt', 'updatedAt'
+        'publishedFormulaIds', 'updatedByUid', 'sourceType', 'sourceSpreadsheetId',
+        'sourceFileId', 'sourceSheetUrl', 'lastSyncedAtMs', 'createdAt', 'updatedAt'
       ])
       && data.chapterId is string && data.chapterId == chapterId && data.chapterId.size() >= 1 && data.chapterId.size() <= 64 && data.chapterId.matches('^[a-zA-Z0-9_\\-]+$')
       && data.schemaVersion is string && data.schemaVersion.size() >= 1 && data.schemaVersion.size() <= 32
@@ -271,6 +272,11 @@ service cloud.firestore {
       && data.entityCounts is map && data.entityCounts.size() <= 20
       && data.publishedFormulaIds is list && data.publishedFormulaIds.size() <= 2000 && (data.publishedFormulaIds.size() == 0 || (data.publishedFormulaIds[0] is string && data.publishedFormulaIds[0].size() <= 128))
       && data.updatedByUid is string && data.updatedByUid == request.auth.uid && data.updatedByUid.size() <= 128
+      && (!('sourceType' in data) || data.sourceType == null || (data.sourceType is string && data.sourceType in ['local', 'google-drive']))
+      && (!('sourceSpreadsheetId' in data) || data.sourceSpreadsheetId == null || (data.sourceSpreadsheetId is string && data.sourceSpreadsheetId.size() <= 200))
+      && (!('sourceFileId' in data) || data.sourceFileId == null || (data.sourceFileId is string && data.sourceFileId.size() <= 200))
+      && (!('sourceSheetUrl' in data) || data.sourceSheetUrl == null || (data.sourceSheetUrl is string && data.sourceSheetUrl.size() <= 500))
+      && (!('lastSyncedAtMs' in data) || data.lastSyncedAtMs == null || (data.lastSyncedAtMs is int || data.lastSyncedAtMs is float))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp && data.updatedAt == request.time;
     }

@@ -283,8 +283,8 @@ export function toFirestoreFormulaPayload(rec: FormulaRecord, uid: string, isCre
       .filter(Boolean)
       .slice(0, 15),
     isShortcut: Boolean(clean.isShortcut),
-    bookPage: Math.max(0, Math.min(5000, Math.round(Number(clean.bookPage) || 1))),
-    pdfPage: Math.max(0, Math.min(5000, Math.round(Number(clean.pdfPage) || 1))),
+    bookPage: Math.max(0, Math.min(9999, Math.round(Number(clean.bookPage) || 1))),
+    pdfPage: Math.max(0, Math.min(9999, Math.round(Number(clean.pdfPage) || 1))),
     confidence: Math.max(0, Math.min(1, Number(clean.confidence ?? 0.95))),
     verificationStatus: ['verified', 'needs_review', 'disputed'].includes(clean.verificationStatus)
       ? clean.verificationStatus
@@ -1051,7 +1051,7 @@ export async function publishRelationalChapterPackageToCloud(
     existingCreatedAt = null;
   }
 
-  const basePkgPayload = {
+  const basePkgPayload: Record<string, unknown> = {
     chapterId: safeChapterId,
     schemaVersion: String(pkg.schemaVersion || '1.2.0').slice(0, 32),
     contentVersion: String(pkg.contentVersion || '1.0.0').slice(0, 64),
@@ -1066,6 +1066,11 @@ export async function publishRelationalChapterPackageToCloud(
     entityCounts: pkg.entityCounts,
     publishedFormulaIds: (pkg.publishedFormulaIds || []).slice(0, 2000),
     updatedByUid: user.uid.slice(0, 128),
+    sourceType: pkg.sourceType === 'local' || pkg.sourceType === 'google-drive' ? pkg.sourceType : null,
+    sourceSpreadsheetId: pkg.sourceSpreadsheetId ? String(pkg.sourceSpreadsheetId).slice(0, 200) : null,
+    sourceFileId: pkg.sourceFileId ? String(pkg.sourceFileId).slice(0, 200) : null,
+    sourceSheetUrl: pkg.sourceSheetUrl ? String(pkg.sourceSheetUrl).slice(0, 500) : null,
+    lastSyncedAtMs: typeof pkg.lastSyncedAtMs === 'number' && Number.isFinite(pkg.lastSyncedAtMs) ? pkg.lastSyncedAtMs : null,
     createdAt: existingCreatedAt || serverTimestamp(),
   };
 
@@ -1196,6 +1201,26 @@ export async function fetchPublishedRelationalPackagesFromCloud(): Promise<Relat
           publishedFormulaIds: Array.isArray(data.publishedFormulaIds) ? data.publishedFormulaIds : [],
           updatedByUid: data.updatedByUid,
           updatedAtMs: data.updatedAt?.toMillis ? data.updatedAt.toMillis() : Date.now(),
+          sourceType:
+            data.sourceType === 'local' || data.sourceType === 'google-drive'
+              ? data.sourceType
+              : undefined,
+          sourceSpreadsheetId:
+            typeof data.sourceSpreadsheetId === 'string' && data.sourceSpreadsheetId.trim()
+              ? data.sourceSpreadsheetId
+              : null,
+          sourceFileId:
+            typeof data.sourceFileId === 'string' && data.sourceFileId.trim()
+              ? data.sourceFileId
+              : null,
+          sourceSheetUrl:
+            typeof data.sourceSheetUrl === 'string' && data.sourceSheetUrl.trim()
+              ? data.sourceSheetUrl
+              : null,
+          lastSyncedAtMs:
+            typeof data.lastSyncedAtMs === 'number' && Number.isFinite(data.lastSyncedAtMs)
+              ? data.lastSyncedAtMs
+              : null,
           dataset,
         });
       } catch {

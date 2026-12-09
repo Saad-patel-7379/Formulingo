@@ -7,6 +7,7 @@ import {
   GOOGLE_SHEETS_MIME,
   parseLocalWorkbook,
   type NormalizedWorkbook,
+  type NormalizedWorkbookSource,
 } from './normalizedWorkbook';
 import { sanitizeFormulaRecord } from './storageAdapter';
 import {
@@ -1612,6 +1613,7 @@ export interface V120FormulaDiffItem {
   latex: string;
   status: V120FormulaDiffStatus;
   projectedRecord: FormulaRecord;
+  previousRecord?: FormulaRecord;
   existingRecordId?: string;
   conflictReason?: string;
 }
@@ -1628,6 +1630,8 @@ export interface V120ImportDiffSummary {
   updatedCount: number;
   unchangedCount: number;
   conflictCount: number;
+  removedFormulaIds: string[];
+  deactivatedCount: number;
 }
 
 function mapV120VerificationStatus(status: string): FormulaRecord['verificationStatus'] {
@@ -1819,6 +1823,7 @@ export function diffAndProjectV120Workbook(
           latex: projected.latex,
           status: 'unchanged',
           projectedRecord: { ...projected, version: existingSameId.version || 1, mastery: existingSameId.mastery },
+          previousRecord: existingSameId,
           existingRecordId: existingSameId.id,
         });
       } else {
@@ -1830,6 +1835,7 @@ export function diffAndProjectV120Workbook(
           latex: projected.latex,
           status: 'updated',
           projectedRecord: { ...projected, version: (existingSameId.version || 1) + 1, mastery: existingSameId.mastery },
+          previousRecord: existingSameId,
           existingRecordId: existingSameId.id,
         });
       }
@@ -1847,6 +1853,7 @@ export function diffAndProjectV120Workbook(
         latex: projected.latex,
         status: 'conflict',
         projectedRecord: projected,
+        previousRecord: legacyMatch,
         existingRecordId: legacyMatch.id,
         conflictReason: `Matches existing formula '${legacyMatch.name}' (ID: ${legacyMatch.id}) by normalized LaTeX. Existing record & its FSRS progress will remain untouched unless merged manually.`,
       });
@@ -1864,15 +1871,59 @@ export function diffAndProjectV120Workbook(
     });
   }
 
+  const incomingFormulaIds = new Set(
+    parsed.dataset.Formulas.map((f) => f.formula_id).filter(Boolean)
+  );
+  const removedFormulaIds = existingFormulas
+    .filter(
+      (f) =>
+        (f.chapterId === chapterId || f.relationalPackageId === chapterId) &&
+        f.isActive !== false &&
+        !incomingFormulaIds.has(f.id)
+    )
+    .map((f) => f.id);
+
+  // Full deterministic hash across ALL 14 tables in parsed.dataset (stripping volatile __rowNum)
+  // so any edit in FormulaConstraints, Variables, FormulaComponents, DistractorRules, etc.
+  // invalidates the idempotencyKey even when row counts stay identical.
+  const canonicalizeRows = <T extends object>(rows: T[]): Record<string, unknown>[] =>
+    rows.map((row) => {
+      const clean: Record<string, unknown> = {};
+      const keys = Object.keys(row as Record<string, unknown>)
+        .filter((k) => k !== '__rowNum')
+        .sort();
+      for (const k of keys) {
+        clean[k] = (row as Record<string, unknown>)[k];
+      }
+      return clean;
+    });
+
+  const canonicalControlledValues: Record<string, string[]> = {};
+  for (const k of Object.keys(parsed.dataset.ControlledValues || {}).sort()) {
+    canonicalControlledValues[k] = [
+      ...(parsed.dataset.ControlledValues[k as V120ControlledValueColumn] || []),
+    ];
+  }
+
   const contentHash = fnv1aHash(
     JSON.stringify({
       chapterId,
       schemaVersion,
       contentVersion,
-      formulas: parsed.dataset.Formulas.map((f) => [f.formula_id, f.canonical_latex, f.formula_name]),
-      components: parsed.dataset.FormulaComponents.length,
-      constraints: parsed.dataset.FormulaConstraints.length,
-      distractors: parsed.dataset.DistractorRules.length,
+      Manifest: canonicalizeRows(parsed.dataset.Manifest),
+      ChapterRegistry: canonicalizeRows(parsed.dataset.ChapterRegistry),
+      Topics: canonicalizeRows(parsed.dataset.Topics),
+      Concepts: canonicalizeRows(parsed.dataset.Concepts),
+      FormulaFamilies: canonicalizeRows(parsed.dataset.FormulaFamilies),
+      Formulas: canonicalizeRows(parsed.dataset.Formulas),
+      FormulaComponents: canonicalizeRows(parsed.dataset.FormulaComponents),
+      FormulaConstraints: canonicalizeRows(parsed.dataset.FormulaConstraints),
+      Variables: canonicalizeRows(parsed.dataset.Variables),
+      FormulaRelationships: canonicalizeRows(parsed.dataset.FormulaRelationships),
+      ConceptRelationships: canonicalizeRows(parsed.dataset.ConceptRelationships),
+      FormulaKeywords: canonicalizeRows(parsed.dataset.FormulaKeywords),
+      DistractorRules: canonicalizeRows(parsed.dataset.DistractorRules),
+      ControlledValues: canonicalControlledValues,
     })
   );
 
@@ -1888,6 +1939,8 @@ export function diffAndProjectV120Workbook(
     updatedCount,
     unchangedCount,
     conflictCount,
+    removedFormulaIds,
+    deactivatedCount: removedFormulaIds.length,
   };
 }
 
@@ -1899,6 +1952,13 @@ export interface V120CommitPlan {
   updatedCount: number;
   unchangedCount: number;
   conflictCount: number;
+  deactivatedCount: number;
+  removedFormulaIds: string[];
+}
+
+export interface V120CommitPlanOptions {
+  source?: NormalizedWorkbookSource;
+  isFullChapterSync?: boolean;
 }
 
 export function computeV120CommitPlan(
@@ -1906,7 +1966,8 @@ export function computeV120CommitPlan(
   currentFormulas: FormulaRecord[],
   existingPackages: RelationalChapterPackage[] = [],
   nowMs = Date.now(),
-  updatedByUid?: string
+  updatedByUid?: string,
+  options?: V120CommitPlanOptions
 ): V120CommitPlan {
   if (!parsed.validation.canPublishToProduction) {
     throw new Error(
@@ -1923,6 +1984,8 @@ export function computeV120CommitPlan(
   let updatedCount = 0;
   let unchangedCount = 0;
   let conflictCount = 0;
+  let deactivatedCount = 0;
+  const deactivatedIds: string[] = [];
 
   for (const item of diff.items) {
     if (item.status === 'unchanged') {
@@ -1961,9 +2024,36 @@ export function computeV120CommitPlan(
     }
   }
 
+  // On a full-chapter sync, softly deactivate any chapter formulas absent from the incoming workbook
+  // WITHOUT deleting them so student FSRS mastery records remain intact.
+  const isFullChapterSync = options?.isFullChapterSync !== false;
+  if (isFullChapterSync && diff.removedFormulaIds.length > 0) {
+    for (const removedId of diff.removedFormulaIds) {
+      const existing = byId.get(removedId);
+      if (!existing || existing.isActive === false) continue;
+      const deactivated: FormulaRecord = {
+        ...existing,
+        isActive: false,
+        version: (existing.version || 1) + 1,
+        mastery: existing.mastery || createDefaultMasteryRecord(existing.id),
+      };
+      byId.set(deactivated.id, deactivated);
+      formulasToWriteCloud.push(deactivated);
+      deactivatedCount++;
+      deactivatedIds.push(deactivated.id);
+    }
+  }
+
   const nextFormulas = Array.from(byId.values()).sort(
     (a, b) => a.chapterNum - b.chapterNum || a.id.localeCompare(b.id)
   );
+
+  const source = options?.source;
+  const sourceSpreadsheetId = source?.spreadsheetId ?? null;
+  const sourceFileId = source?.fileId ?? null;
+  const sourceSheetUrl = sourceSpreadsheetId
+    ? `https://docs.google.com/spreadsheets/d/${sourceSpreadsheetId}/edit`
+    : null;
 
   const manifest = parsed.dataset.Manifest[0];
   const chapterPackage: RelationalChapterPackage = {
@@ -1982,6 +2072,11 @@ export function computeV120CommitPlan(
     publishedFormulaIds,
     updatedByUid,
     updatedAtMs: nowMs,
+    sourceType: source?.type,
+    sourceSpreadsheetId,
+    sourceFileId,
+    sourceSheetUrl,
+    lastSyncedAtMs: nowMs,
     dataset: parsed.dataset,
   };
 
@@ -1993,5 +2088,7 @@ export function computeV120CommitPlan(
     updatedCount,
     unchangedCount,
     conflictCount,
+    deactivatedCount,
+    removedFormulaIds: deactivatedIds,
   };
 }

@@ -538,9 +538,9 @@ export function App() {
     [activeTab]
   );
 
-  // Derived formula pools
+  // Derived formula pools (exclude softly deactivated formulas while keeping their FSRS records intact)
   const allVerifiedFormulas = useMemo(
-    () => formulas.filter((f) => f.verificationStatus === 'verified'),
+    () => formulas.filter((f) => f.verificationStatus === 'verified' && f.isActive !== false),
     [formulas]
   );
 
@@ -674,6 +674,8 @@ export function App() {
         numeratorAnswer: '',
         denominatorAnswer: '',
         answeredCurrent: false,
+        lastAnswerCorrect: null,
+        lastXpEarned: 0,
         questionStartTime: Date.now(),
       };
       setCurrentLesson(newSession);
@@ -868,6 +870,8 @@ export function App() {
       },
       lastUserAnswer: userResponse,
       answeredCurrent: true,
+      lastAnswerCorrect: isCorrect,
+      lastXpEarned: gainedXp,
     };
 
     setCurrentLesson(updatedLesson);
@@ -950,6 +954,8 @@ export function App() {
         numeratorAnswer: '',
         denominatorAnswer: '',
         answeredCurrent: false,
+        lastAnswerCorrect: null,
+        lastXpEarned: 0,
         questionStartTime: Date.now(),
       };
       setCurrentLesson(nextSess);
@@ -1476,12 +1482,15 @@ export function App() {
             appendLocalAuditLog(
               'import',
               plan.chapterPackage.chapterId,
-              `v${plan.chapterPackage.schemaVersion} ${sourceTag} Import (${plan.chapterPackage.chapterName}): +${plan.addedCount} new, ${plan.updatedCount} updated, ${plan.unchangedCount} unchanged, ${plan.conflictCount} conflicts`,
+              `v${plan.chapterPackage.schemaVersion} ${sourceTag} Import (${plan.chapterPackage.chapterName}): +${plan.addedCount} new, ${plan.updatedCount} updated, ${plan.unchangedCount} unchanged, ${plan.conflictCount} conflicts${
+                plan.deactivatedCount > 0 ? `, ${plan.deactivatedCount} deactivated (FSRS kept)` : ''
+              }`,
               {
                 filename: workbook.source.fileName,
                 sourceType: workbook.source.type,
                 originFormat: workbook.source.originFormat,
                 googleFileId: workbook.source.fileId || null,
+                sourceSpreadsheetId: workbook.source.spreadsheetId || null,
                 chapterId: plan.chapterPackage.chapterId,
                 selectedCount: selectedFormulaIds.length,
               },
@@ -1490,6 +1499,7 @@ export function App() {
                 updatedCount: plan.updatedCount,
                 unchangedCount: plan.unchangedCount,
                 conflictCount: plan.conflictCount,
+                deactivatedCount: plan.deactivatedCount,
                 entityCounts: plan.chapterPackage.entityCounts,
               }
             );
@@ -1536,6 +1546,8 @@ export function App() {
       } else {
         showToast(
           `Published v${result.schemaVersion} "${result.chapterName}" (${result.effectiveFormulaIds.length} formulas): +${result.addedCount} new, ${result.updatedCount} updated, ${result.unchangedCount} unchanged${
+            result.deactivatedCount > 0 ? `, ${result.deactivatedCount} deactivated` : ''
+          }${
             cloudPublished ? ' • Staged & published to Cloud Firestore!' : ' (saved locally).'
           }`,
           cloudPublished ? '☁️' : '✅'
@@ -1875,6 +1887,8 @@ export function App() {
                 numeratorAnswer: '',
                 denominatorAnswer: '',
                 answeredCurrent: false,
+                lastAnswerCorrect: null,
+                lastXpEarned: 0,
                 questionStartTime: Date.now(),
               });
             }}
@@ -2070,6 +2084,8 @@ export function App() {
                 numeratorAnswer: '',
                 denominatorAnswer: '',
                 answeredCurrent: false,
+                lastAnswerCorrect: null,
+                lastXpEarned: 0,
                 questionStartTime: Date.now(),
               });
             }}
@@ -2152,6 +2168,8 @@ export function App() {
                 numeratorAnswer: '',
                 denominatorAnswer: '',
                 answeredCurrent: false,
+                lastAnswerCorrect: null,
+                lastXpEarned: 0,
                 questionStartTime: Date.now(),
               });
             }}

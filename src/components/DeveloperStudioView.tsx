@@ -7,7 +7,7 @@ import type {
   FormulaRecord,
   SubjectId,
 } from '../types/formula';
-import { formatPlainTitle, renderMath } from '../utils/mathRenderer';
+import { formatTextWithMath, renderMath } from '../utils/mathRenderer';
 import { computeDatabaseQualityReport } from '../utils/storageAdapter';
 
 interface DeveloperStudioViewProps {
@@ -517,7 +517,10 @@ export const DeveloperStudioView: React.FC<DeveloperStudioViewProps> = ({
                       </div>
                     </td>
                     <td className="p-2.5 align-top space-y-1 max-w-[220px]">
-                      <div className="font-bold text-slate-800">{formatPlainTitle(f.name)}</div>
+                      <div
+                        className="font-bold text-slate-800"
+                        dangerouslySetInnerHTML={{ __html: formatTextWithMath(f.name) }}
+                      />
                       <div className="flex flex-wrap gap-1">
                         {(f.tags || []).map((t) => (
                           <span

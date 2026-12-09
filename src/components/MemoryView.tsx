@@ -323,8 +323,19 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                     ⚡ Formula Confusion Alert
                   </span>
                   <h4 id="confusionPairTitle" className="text-xs font-black text-slate-800 mt-0.5">
-                    Ch.{confusedPairs[0][0].chapterNum}: &ldquo;{confusedPairs[0][0].name}&rdquo; vs
-                    &ldquo;{confusedPairs[0][1].name}&rdquo;
+                    Ch.{confusedPairs[0][0].chapterNum}: &ldquo;
+                    <span
+                      dangerouslySetInnerHTML={{
+                        __html: formatTextWithMath(confusedPairs[0][0].name),
+                      }}
+                    />
+                    &rdquo; vs &ldquo;
+                    <span
+                      dangerouslySetInnerHTML={{
+                        __html: formatTextWithMath(confusedPairs[0][1].name),
+                      }}
+                    />
+                    &rdquo;
                   </h4>
                 </div>
                 <button
@@ -345,7 +356,10 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                     className="p-2 rounded-lg bg-white border border-amber-200 space-y-1"
                   >
                     <div className="font-extrabold text-slate-800 text-[11px]">
-                      {cf.name} (p.{cf.bookPage})
+                      <span
+                        dangerouslySetInnerHTML={{ __html: formatTextWithMath(cf.name) }}
+                      />{' '}
+                      (p.{cf.bookPage})
                     </div>
                     <div
                       className="overflow-x-auto"

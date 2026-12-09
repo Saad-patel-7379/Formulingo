@@ -1578,4 +1578,277 @@ test('Cloud Sync: synchronous Universal Import & AI diffs populate cloud payload
   );
 });
 
+test('Bug #1 Regression: tile-builder and fractional blank questions never present a 1-tile bank', async () => {
+  const { segmentFormulaIntoTiles, isValidMathematicalTile } = await import('./formulaTileSegmenter');
+  const { buildFractionalQuestionSpec } = await import('./fractionalExerciseEngine');
+
+  // Single-term & simple RHS expressions that previously produced 0 distractors (1-tile banks)
+  const trickySingleTermExprs = [
+    '2^n',
+    '2^{n-1}',
+    'n!',
+    '2a',
+    'b^2',
+    'r!',
+    'x',
+    'n',
+    'k',
+    '1',
+    '0',
+    '-1',
+    '6',
+    '\\binom{n}{r}',
+    '{}^{n}C_r',
+    'T_{r+1}',
+    'a_n',
+    '\\sqrt{ab}',
+    '\\ln x',
+    'e^{i\\theta}',
+    '|z|',
+    '\\pi',
+    '\\frac{1}{2a}',
+  ];
+
+  for (const expr of trickySingleTermExprs) {
+    const seg = segmentFormulaIntoTiles(expr);
+    assert.ok(
+      seg.bankTokens.length >= 3,
+      `segmentFormulaIntoTiles("${expr}") must present >= 3 tiles, got ${seg.bankTokens.length}: ${JSON.stringify(seg.bankTokens)}`
+    );
+    assert.ok(
+      seg.distractorTiles.length >= 2,
+      `segmentFormulaIntoTiles("${expr}") must include >= 2 distractors, got ${seg.distractorTiles.length}`
+    );
+    for (const tile of seg.bankTokens) {
+      assert.equal(
+        isValidMathematicalTile(tile),
+        true,
+        `Bank tile "${tile}" for "${expr}" must be syntactically valid`
+      );
+    }
+  }
+
+  // Fractional formulas whose numerator or denominator is a single token (e.g. 2a, n!, 1, 6, a)
+  const fractionalRecords: FormulaRecord[] = [
+    {
+      ...SAMPLE_MATH_RECORD,
+      id: 'reg-quad-frac',
+      name: 'Quadratic Formula',
+      lhs: 'x',
+      rhs: '\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}',
+      latex: 'x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}',
+    },
+    {
+      ...SAMPLE_MATH_RECORD,
+      id: 'reg-comb-frac',
+      name: 'Binomial Coefficient',
+      lhs: '\\binom{n}{r}',
+      rhs: '\\frac{n!}{r!(n-r)!}',
+      latex: '\\binom{n}{r} = \\frac{n!}{r!(n-r)!}',
+    },
+    {
+      ...SAMPLE_MATH_RECORD,
+      id: 'reg-sum-roots',
+      name: 'Sum of Roots',
+      lhs: '\\alpha + \\beta',
+      rhs: '-\\frac{b}{a}',
+      latex: '\\alpha + \\beta = -\\frac{b}{a}',
+    },
+    {
+      ...SAMPLE_MATH_RECORD,
+      id: 'reg-sum-sq',
+      name: 'Sum of Squares',
+      lhs: '\\sum_{k=1}^n k^2',
+      rhs: '\\frac{n(n+1)(2n+1)}{6}',
+      latex: '\\sum_{k=1}^n k^2 = \\frac{n(n+1)(2n+1)}{6}',
+    },
+    {
+      ...SAMPLE_MATH_RECORD,
+      id: 'reg-single-rhs',
+      name: 'Sum of Binomial Coefficients',
+      lhs: '\\sum_{r=0}^n \\binom{n}{r}',
+      rhs: '2^n',
+      latex: '\\sum_{r=0}^n \\binom{n}{r} = 2^n',
+    },
+  ];
+
+  for (const rec of fractionalRecords) {
+    // Check all 3 fractional formats when applicable
+    for (const fmt of ['fill_numerator', 'fill_denominator', 'fill_both'] as const) {
+      const spec = buildFractionalQuestionSpec(rec, fmt);
+      if (spec) {
+        assert.ok(
+          spec.numeratorTokens.length >= 3,
+          `${rec.id} (${fmt}) numeratorTokens must have >= 3 tiles, got ${spec.numeratorTokens.length}: ${JSON.stringify(spec.numeratorTokens)}`
+        );
+        assert.ok(
+          spec.denominatorTokens.length >= 3,
+          `${rec.id} (${fmt}) denominatorTokens must have >= 3 tiles, got ${spec.denominatorTokens.length}: ${JSON.stringify(spec.denominatorTokens)}`
+        );
+        assert.ok(
+          spec.combinedTokens.length >= 3,
+          `${rec.id} (${fmt}) combinedTokens must have >= 3 tiles, got ${spec.combinedTokens.length}: ${JSON.stringify(spec.combinedTokens)}`
+        );
+      }
+    }
+
+    // Check full buildExerciseItem across all tiler modes
+    for (const mode of ['complete_rhs', 'reverse_recall', 'fill_blank'] as const) {
+      const ex = buildExerciseItem(rec, mode, false);
+      if (ex.interactionMode === 'tiler') {
+        assert.ok(
+          Array.isArray(ex.tokens) && ex.tokens.length >= 3,
+          `buildExerciseItem(${rec.id}, ${mode}) in tiler mode must present >= 3 tiles, got ${JSON.stringify(ex.tokens)}`
+        );
+      }
+    }
+  }
+});
+
+test('Bug #2 Regression: tile-builder feedback distinguishes incorrect vs correct regardless of mastery score (0%, 50%, 100%)', async () => {
+  const { resolveLessonFeedbackState } = await import('./equationBuilderState');
+  const { buildFractionalQuestionSpec, validateFractionalAnswer } = await import('./fractionalExerciseEngine');
+
+  const baseRec: FormulaRecord = {
+    ...SAMPLE_MATH_RECORD,
+    id: 'reg-feedback-zero',
+    name: 'Sum of Binomial Coefficients',
+    lhs: '\\sum_{r=0}^n \\binom{n}{r}',
+    rhs: '2^n',
+    latex: '\\sum_{r=0}^n \\binom{n}{r} = 2^n',
+    mastery: { ...createDefaultMasteryRecord('reg-feedback-zero'), masteryEstimate: 0 },
+  };
+  const ex = buildExerciseItem(baseRec, 'complete_rhs', false);
+
+  // Submitting a wrong tile on a 0-mastery formula (where oldMastery === 0 and newMastery === 0)
+  assert.equal(
+    MathValidator.validateTilerAnswer('2^{n-1}', ex.expectedAnswer, baseRec),
+    false,
+    'Wrong tile 2^{n-1} must fail validation against 2^n'
+  );
+  assert.equal(
+    MathValidator.validateTilerAnswer('2^n', ex.expectedAnswer, baseRec),
+    true,
+    'Exact tile 2^n must pass validation'
+  );
+
+  // Previously, LessonOverlay checked `lastDelta.newMastery >= lastDelta.oldMastery`, so 0 >= 0 showed GREEN!
+  const wrongAtZeroMastery = resolveLessonFeedbackState({
+    answeredCurrent: true,
+    lastAnswerCorrect: false,
+    queue: [ex],
+    currentIndex: 0,
+    deltas: {
+      [baseRec.id]: { name: baseRec.name, oldMastery: 0, newMastery: 0, stability: 1 },
+    },
+  });
+  assert.deepEqual(wrongAtZeroMastery, { isAnswered: true, wasCorrect: false });
+
+  // Wrong answer at 100% mastery even if delta stayed clamped or equal
+  const wrongAtMaxMastery = resolveLessonFeedbackState({
+    answeredCurrent: true,
+    lastAnswerCorrect: false,
+    queue: [ex],
+    currentIndex: 0,
+    deltas: {
+      [baseRec.id]: { name: baseRec.name, oldMastery: 100, newMastery: 100, stability: 30 },
+    },
+  });
+  assert.deepEqual(wrongAtMaxMastery, { isAnswered: true, wasCorrect: false });
+
+  // Correct answer at 100% mastery (where 100 === 100) must STILL show green!
+  const correctAtMaxMastery = resolveLessonFeedbackState({
+    answeredCurrent: true,
+    lastAnswerCorrect: true,
+    queue: [ex],
+    currentIndex: 0,
+    deltas: {
+      [baseRec.id]: { name: baseRec.name, oldMastery: 100, newMastery: 100, stability: 45 },
+    },
+  });
+  assert.deepEqual(correctAtMaxMastery, { isAnswered: true, wasCorrect: true });
+
+  // Fallback when lastAnswerCorrect is omitted on a 0->0 mastery delta must NOT falsely claim correct
+  const fallbackZeroDelta = resolveLessonFeedbackState({
+    answeredCurrent: true,
+    lastAnswerCorrect: undefined,
+    queue: [ex],
+    currentIndex: 0,
+    deltas: {
+      [baseRec.id]: { name: baseRec.name, oldMastery: 0, newMastery: 0, stability: 1 },
+    },
+  });
+  assert.deepEqual(fallbackZeroDelta, { isAnswered: true, wasCorrect: false });
+
+  // Fractional wrong answer validation must also return false
+  const fracRec: FormulaRecord = {
+    ...SAMPLE_MATH_RECORD,
+    id: 'reg-frac-fb',
+    lhs: 'x',
+    rhs: '\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}',
+    latex: 'x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}',
+  };
+  const denSpec = buildFractionalQuestionSpec(fracRec, 'fill_denominator');
+  assert.ok(denSpec);
+  assert.equal(validateFractionalAnswer(denSpec!, '', '4a', fracRec), false);
+  assert.equal(validateFractionalAnswer(denSpec!, '', '2a', fracRec), true);
+});
+
+test('Bug #3 Regression: formatTextWithMath renders delimited and un-delimited LaTeX cleanly in titles and conditions without corrupting English prose', async () => {
+  const { formatTextWithMath } = await import('./mathRenderer');
+
+  // 1. Real v1.2.0 conditions with parenthetical prose annotations
+  const v120Cond =
+    'a \\neq 0 (strict); a, b, c \\in \\mathbb{R} (JEE regime); x \\in \\mathbb{C}';
+  const renderedCond = formatTextWithMath(v120Cond);
+  assert.equal(renderedCond.includes('\\neq'), false, 'Raw \\neq must not leak into rendered conditions');
+  assert.equal(renderedCond.includes('\\in'), false, 'Raw \\in must not leak into rendered conditions');
+  assert.equal(renderedCond.includes('\\mathbb'), false, 'Raw \\mathbb must not leak into rendered conditions');
+  assert.equal(renderedCond.includes('(strict);'), true, 'English annotation (strict) must remain intact');
+  assert.equal(renderedCond.includes('(JEE regime);'), true, 'English annotation (JEE regime) must remain intact');
+  assert.equal(renderedCond.includes('≠'), true, 'Rendered condition must contain ≠');
+  assert.equal(renderedCond.includes('ℝ'), true, 'Rendered condition must contain ℝ');
+  assert.equal(renderedCond.includes('ℂ'), true, 'Rendered condition must contain ℂ');
+
+  // 2. Question titles with un-delimited LaTeX & math notations
+  const title1 = formatTextWithMath('Binomial Expansion of (x + a)^n');
+  assert.equal(title1.startsWith('Binomial Expansion of '), true);
+  assert.equal(title1.includes('offline-math') || title1.includes('math-render'), true);
+  assert.equal(title1.includes('<sup>n</sup>'), true);
+
+  const title2 = formatTextWithMath('General Term T_{r+1} of (x + y)^n');
+  assert.equal(title2.includes('General Term '), true);
+  assert.equal(title2.includes('<sub>r+1</sub>'), true);
+  assert.equal(title2.includes('{r+1}'), false, 'Raw LaTeX braces {r+1} must not leak');
+
+  const title3 = formatTextWithMath('Sum of Binomial Coefficients \\sum_{r=0}^n \\binom{n}{r}');
+  assert.equal(title3.includes('\\sum'), false, 'Raw \\sum must not leak');
+  assert.equal(title3.includes('\\binom'), false, 'Raw \\binom must not leak');
+  assert.equal(title3.includes('∑'), true);
+
+  // 3. Delimited math: $...$, $$...$$, \(...\), \[...\]
+  const delim1 = formatTextWithMath('Find \\(\\sin^2\\theta + \\cos^2\\theta\\) for $\\theta \\in \\mathbb{R}$');
+  assert.equal(delim1.includes('\\('), false, '\\( delimiter must not leak');
+  assert.equal(delim1.includes('\\sin'), false, 'Raw \\sin must not leak');
+  assert.equal(delim1.includes('$'), false, 'Raw $ delimiter must not leak');
+  assert.equal(delim1.includes('θ'), true);
+
+  // 4. Conditions with escaped set braces \{0, 1, \dots, n\} and ASCII inequalities
+  const setCond = formatTextWithMath('n \\in \\mathbb{N}, r \\in \\{0, 1, \\dots, n\\}');
+  assert.equal(setCond.includes('\\{'), false, 'Raw \\{ must not leak');
+  assert.equal(setCond.includes('\\dots'), false, 'Raw \\dots must not leak');
+  assert.equal(setCond.includes('{0, 1, …'), true, 'Escaped set braces should render as literal { ... }');
+
+  const asciiCond = formatTextWithMath('cos(theta) != 0');
+  assert.equal(asciiCond.includes('!='), false, 'ASCII != should render as math ≠');
+  assert.equal(asciiCond.includes('≠'), true);
+
+  // 5. Plain English titles & hyphenated words must NOT be corrupted
+  const plainEnglish = formatTextWithMath('Quadratic Formula (Sridharacharya Formula)');
+  assert.equal(plainEnglish, 'Quadratic Formula (Sridharacharya Formula)');
+  const hyphenated = formatTextWithMath('Non-zero real numbers (strict degree-2) in v1.2.0');
+  assert.equal(hyphenated, 'Non-zero real numbers (strict degree-2) in v1.2.0');
+});
+
+
 

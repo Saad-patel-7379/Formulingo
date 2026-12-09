@@ -203,6 +203,8 @@ export interface ActiveLessonSession {
   numeratorAnswer?: string;
   denominatorAnswer?: string;
   answeredCurrent: boolean;
+  lastAnswerCorrect?: boolean | null;
+  lastXpEarned?: number;
   questionStartTime: number;
 }
 

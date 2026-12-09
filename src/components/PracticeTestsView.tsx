@@ -519,6 +519,12 @@ export const PracticeTestsView: React.FC<PracticeTestsViewProps> = ({
                   onChange={(e) => onUpdateDraftPrompt(idx, e.target.value)}
                   className="w-full px-2 py-1 rounded border border-slate-200 font-bold text-slate-800 bg-white"
                 />
+                {/[\\$^_=<>|]/.test(q.prompt) && (
+                  <div
+                    className="px-2 py-1 rounded bg-white/80 border border-slate-100 text-xs font-bold text-slate-800"
+                    dangerouslySetInnerHTML={{ __html: formatTextWithMath(q.prompt) }}
+                  />
+                )}
                 <div
                   className="p-2 rounded bg-white border border-slate-200 overflow-x-auto"
                   dangerouslySetInnerHTML={{ __html: renderMath(q.mathDisplay, false) }}

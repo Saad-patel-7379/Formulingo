@@ -198,6 +198,11 @@
         "entityCounts": { "type": "object" },
         "publishedFormulaIds": { "type": "array", "items": { "type": "string", "maxLength": 128 } },
         "updatedByUid": { "type": "string", "maxLength": 128 },
+        "sourceType": { "type": "string", "enum": ["local", "google-drive"], "maxLength": 32 },
+        "sourceSpreadsheetId": { "type": "string", "maxLength": 200 },
+        "sourceFileId": { "type": "string", "maxLength": 200 },
+        "sourceSheetUrl": { "type": "string", "maxLength": 500 },
+        "lastSyncedAtMs": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

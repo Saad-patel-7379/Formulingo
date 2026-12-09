@@ -18,10 +18,14 @@ import {
 import type {
   RelationalChapterPackage,
   V120ConceptRelationshipRow,
+  V120DistractorRuleRow,
+  V120FormulaComponentRow,
+  V120FormulaConstraintRow,
   V120FormulaRelationshipRow,
   V120FormulaRow,
   V120ParsedWorkbook,
   V120ValidationIssue,
+  V120VariableRow,
   V120WorkbookDataset,
 } from './v120Schema';
 import {
@@ -34,11 +38,19 @@ import {
   validateV120Dataset,
 } from './v120WorkbookImporter';
 
+export interface V120SelectableFormulaChildPreview {
+  components: V120FormulaComponentRow[];
+  constraints: V120FormulaConstraintRow[];
+  variables: V120VariableRow[];
+  distractorRules: V120DistractorRuleRow[];
+}
+
 export interface V120SelectableFormulaItem {
   formulaId: string;
   formulaName: string;
   canonicalLatex: string;
   displayLatex: string;
+  conditionsSummary: string;
   topicId: string;
   topicName: string;
   conceptId: string;
@@ -57,14 +69,17 @@ export interface V120SelectableFormulaItem {
   isSupplementary: boolean;
   isValidForSelection: boolean;
   diffStatus: V120FormulaDiffStatus;
+  previousRecord?: FormulaRecord;
   existingRecordId?: string;
   conflictReason?: string;
   rowIssues: V120ValidationIssue[];
+  rowWarnings: V120ValidationIssue[];
   componentCount: number;
   constraintCount: number;
   variableCount: number;
   keywordCount: number;
   distractorRuleCount: number;
+  childPreview: V120SelectableFormulaChildPreview;
 }
 
 export interface V120SelectablePreviewModel {
@@ -93,6 +108,8 @@ export interface V120SelectionResolution {
   excludedConceptRelationships: V120ConceptRelationshipRow[];
   subsetParsed: V120ParsedWorkbook;
   subsetDiff: V120ImportDiffSummary;
+  isFullChapterSync: boolean;
+  removedFormulaIds: string[];
   hasZeroSelection: boolean;
 }
 
@@ -112,11 +129,16 @@ export interface UnifiedImportResult {
   updatedCount: number;
   unchangedCount: number;
   conflictCount: number;
+  deactivatedCount: number;
+  removedFormulaIds: string[];
   commitPlan: V120CommitPlan;
   subsetParsed: V120ParsedWorkbook;
 }
 
 export function isFormulaSupplementary(frm: V120FormulaRow): boolean {
+  if (frm.source_page_start === 6969 || frm.source_page_end === 6969) {
+    return true;
+  }
   const rel = (frm.jee_relevance || '').toLowerCase();
   const type = (frm.formula_type || '').toLowerCase();
   const status = (frm.verification_status || '').toLowerCase();
@@ -148,35 +170,96 @@ export function buildSelectableFormulaList(
   const familyMap = new Map(dataset.FormulaFamilies.map((f) => [f.formula_family_id, f]));
   const diffByFormulaId = new Map(diff.items.map((item) => [item.formulaId, item]));
 
-  const compCounts = new Map<string, number>();
+  // Pre-group child tables & row-to-formula mappings in a single O(N) pass
+  const compsByFormula = new Map<string, V120FormulaComponentRow[]>();
+  const compRowToFormulaId = new Map<number, string>();
   for (const c of dataset.FormulaComponents) {
-    compCounts.set(c.formula_id, (compCounts.get(c.formula_id) || 0) + 1);
+    const arr = compsByFormula.get(c.formula_id) || [];
+    arr.push(c);
+    compsByFormula.set(c.formula_id, arr);
+    if (typeof c.__rowNum === 'number') compRowToFormulaId.set(c.__rowNum, c.formula_id);
   }
-  const constCounts = new Map<string, number>();
+
+  const constsByFormula = new Map<string, V120FormulaConstraintRow[]>();
+  const constRowToFormulaId = new Map<number, string>();
   for (const c of dataset.FormulaConstraints) {
-    constCounts.set(c.formula_id, (constCounts.get(c.formula_id) || 0) + 1);
+    const arr = constsByFormula.get(c.formula_id) || [];
+    arr.push(c);
+    constsByFormula.set(c.formula_id, arr);
+    if (typeof c.__rowNum === 'number') constRowToFormulaId.set(c.__rowNum, c.formula_id);
   }
-  const varCounts = new Map<string, number>();
+
+  const varsByFormula = new Map<string, V120VariableRow[]>();
+  const varRowToFormulaId = new Map<number, string>();
   for (const v of dataset.Variables) {
-    varCounts.set(v.formula_id, (varCounts.get(v.formula_id) || 0) + 1);
+    const arr = varsByFormula.get(v.formula_id) || [];
+    arr.push(v);
+    varsByFormula.set(v.formula_id, arr);
+    if (typeof v.__rowNum === 'number') varRowToFormulaId.set(v.__rowNum, v.formula_id);
   }
+
   const kwCounts = new Map<string, number>();
+  const kwRowToFormulaId = new Map<number, string>();
   for (const k of dataset.FormulaKeywords) {
     kwCounts.set(k.formula_id, (kwCounts.get(k.formula_id) || 0) + 1);
+    if (typeof k.__rowNum === 'number') kwRowToFormulaId.set(k.__rowNum, k.formula_id);
   }
-  const drCounts = new Map<string, number>();
+
+  const drsByFormula = new Map<string, V120DistractorRuleRow[]>();
+  const drRowToFormulaId = new Map<number, string>();
   for (const dr of dataset.DistractorRules) {
     if (dr.target_formula_id) {
-      drCounts.set(dr.target_formula_id, (drCounts.get(dr.target_formula_id) || 0) + 1);
+      const arr = drsByFormula.get(dr.target_formula_id) || [];
+      arr.push(dr);
+      drsByFormula.set(dr.target_formula_id, arr);
+      if (typeof dr.__rowNum === 'number') drRowToFormulaId.set(dr.__rowNum, dr.target_formula_id);
     }
   }
 
-  const errorsByRowNum = new Map<number, V120ValidationIssue[]>();
+  const formulaRowToId = new Map<number, string>();
+  for (const frm of dataset.Formulas) {
+    if (frm.formula_id && typeof frm.__rowNum === 'number') {
+      formulaRowToId.set(frm.__rowNum, frm.formula_id);
+    }
+  }
+
+  const resolveIssueFormulaId = (issue: V120ValidationIssue): string | null => {
+    if (typeof issue.row !== 'number') return null;
+    switch (issue.sheet) {
+      case 'Formulas':
+        return formulaRowToId.get(issue.row) || null;
+      case 'FormulaComponents':
+        return compRowToFormulaId.get(issue.row) || null;
+      case 'FormulaConstraints':
+        return constRowToFormulaId.get(issue.row) || null;
+      case 'Variables':
+        return varRowToFormulaId.get(issue.row) || null;
+      case 'FormulaKeywords':
+        return kwRowToFormulaId.get(issue.row) || null;
+      case 'DistractorRules':
+        return drRowToFormulaId.get(issue.row) || null;
+      default:
+        return null;
+    }
+  };
+
+  const errorsByFormulaId = new Map<string, V120ValidationIssue[]>();
   for (const err of validation.blockingErrors) {
-    if (err.sheet === 'Formulas' && typeof err.row === 'number') {
-      const list = errorsByRowNum.get(err.row) || [];
+    const fid = resolveIssueFormulaId(err);
+    if (fid) {
+      const list = errorsByFormulaId.get(fid) || [];
       list.push(err);
-      errorsByRowNum.set(err.row, list);
+      errorsByFormulaId.set(fid, list);
+    }
+  }
+
+  const warningsByFormulaId = new Map<string, V120ValidationIssue[]>();
+  for (const warn of validation.warnings) {
+    const fid = resolveIssueFormulaId(warn);
+    if (fid) {
+      const list = warningsByFormulaId.get(fid) || [];
+      list.push(warn);
+      warningsByFormulaId.set(fid, list);
     }
   }
 
@@ -192,7 +275,12 @@ export function buildSelectableFormulaList(
     const concept = conceptMap.get(frm.concept_id);
     const family = frm.formula_family_id ? familyMap.get(frm.formula_family_id) : undefined;
     const diffItem = diffByFormulaId.get(frm.formula_id);
-    const rowIssues = errorsByRowNum.get(frm.__rowNum) || [];
+    const rowIssues = errorsByFormulaId.get(frm.formula_id) || [];
+    const rowWarnings = warningsByFormulaId.get(frm.formula_id) || [];
+    const components = compsByFormula.get(frm.formula_id) || [];
+    const constraints = constsByFormula.get(frm.formula_id) || [];
+    const variables = varsByFormula.get(frm.formula_id) || [];
+    const distractorRules = drsByFormula.get(frm.formula_id) || [];
 
     const isSupp = isFormulaSupplementary(frm);
     if (isSupp) supplementaryCount++;
@@ -217,11 +305,18 @@ export function buildSelectableFormulaList(
       defaultSelectedIds.push(frm.formula_id);
     }
 
+    const activeConstraints = constraints.filter((c) => c.is_active === 'TRUE');
+    const conditionsSummary =
+      frm.conditions_summary ||
+      activeConstraints.map((c) => c.expression_latex).filter(Boolean).join(', ') ||
+      'Always valid';
+
     items.push({
       formulaId: frm.formula_id,
       formulaName: frm.formula_name || frm.formula_id,
       canonicalLatex: frm.canonical_latex,
       displayLatex: frm.display_latex || frm.canonical_latex,
+      conditionsSummary,
       topicId: frm.topic_id,
       topicName,
       conceptId: frm.concept_id,
@@ -240,14 +335,22 @@ export function buildSelectableFormulaList(
       isSupplementary: isSupp,
       isValidForSelection,
       diffStatus: diffItem?.status || 'new',
+      previousRecord: diffItem?.previousRecord,
       existingRecordId: diffItem?.existingRecordId,
       conflictReason: diffItem?.conflictReason,
       rowIssues,
-      componentCount: compCounts.get(frm.formula_id) || 0,
-      constraintCount: constCounts.get(frm.formula_id) || 0,
-      variableCount: varCounts.get(frm.formula_id) || 0,
+      rowWarnings,
+      componentCount: components.length,
+      constraintCount: constraints.length,
+      variableCount: variables.length,
       keywordCount: kwCounts.get(frm.formula_id) || 0,
-      distractorRuleCount: drCounts.get(frm.formula_id) || 0,
+      distractorRuleCount: distractorRules.length,
+      childPreview: {
+        components,
+        constraints,
+        variables,
+        distractorRules,
+      },
     });
   }
 
@@ -532,6 +635,8 @@ export function resolveV120SelectionDependencies(
     existingPackages
   );
 
+  const isFullChapterSync = effectiveFormulaIds.length === dataset.Formulas.length;
+
   return {
     userSelectedFormulaIds: validUserSelected,
     mandatoryDependencies,
@@ -540,6 +645,8 @@ export function resolveV120SelectionDependencies(
     excludedConceptRelationships,
     subsetParsed,
     subsetDiff,
+    isFullChapterSync,
+    removedFormulaIds: isFullChapterSync ? subsetDiff.removedFormulaIds : [],
     hasZeroSelection: effectiveFormulaIds.length === 0,
   };
 }
@@ -609,7 +716,11 @@ export async function importNormalizedWorkbook(
     existingFormulas,
     existingPackages,
     options?.nowMs ?? Date.now(),
-    options?.updatedByUid
+    options?.updatedByUid,
+    {
+      source: workbook.source,
+      isFullChapterSync: resolution.isFullChapterSync,
+    }
   );
 
   if (options?.onCommit) {
@@ -632,6 +743,8 @@ export async function importNormalizedWorkbook(
     updatedCount: commitPlan.updatedCount,
     unchangedCount: commitPlan.unchangedCount,
     conflictCount: commitPlan.conflictCount,
+    deactivatedCount: commitPlan.deactivatedCount,
+    removedFormulaIds: commitPlan.removedFormulaIds,
     commitPlan,
     subsetParsed: resolution.subsetParsed,
   };

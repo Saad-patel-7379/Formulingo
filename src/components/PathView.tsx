@@ -1647,9 +1647,10 @@ export const PathView: React.FC<PathViewProps> = ({
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="font-extrabold text-xs text-slate-800 truncate">
-                            {f.name}
-                          </span>
+                          <span
+                            className="font-extrabold text-xs text-slate-800 truncate"
+                            dangerouslySetInnerHTML={{ __html: formatTextWithMath(f.name) }}
+                          />
                           {f.isShortcut && (
                             <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 shrink-0">
                               ⚡ Shortcut

@@ -161,6 +161,7 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
     addedCount: number;
     updatedCount: number;
     unchangedCount: number;
+    deactivatedCount: number;
     prunedRelationshipCount: number;
   } | null>(null);
   const [v120Session, setV120Session] = useState<{
@@ -169,6 +170,8 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
     diff: V120ImportDiffSummary;
   } | null>(null);
   const [selectedFormulaIds, setSelectedFormulaIds] = useState<Set<string>>(new Set());
+  const [syncingChapterId, setSyncingChapterId] = useState<string | null>(null);
+  const [isRefetchingSession, setIsRefetchingSession] = useState(false);
   const lastRetryActionRef = useRef<(() => Promise<void>) | null>(null);
 
   // Google Drive Confirmation Modal State
@@ -448,6 +451,121 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
     await runListFileImport();
   };
 
+  // On-demand "Sync from Google Sheets" for an already-published relational chapter package
+  const handleSyncChapterFromGoogleSheet = async (pkg: RelationalChapterPackage) => {
+    const spreadsheetId = pkg.sourceSpreadsheetId || pkg.sourceFileId;
+    if (!spreadsheetId) {
+      await handleStartGoogleDriveImport();
+      return;
+    }
+
+    const runChapterSync = async () => {
+      if (!onEnsureGoogleDriveToken) {
+        setImportError(
+          new ImportPipelineError(
+            'AUTH_REQUIRED',
+            'Google Workspace sign-in handler is not configured.'
+          )
+        );
+        setImportPhase('failed');
+        return;
+      }
+
+      setSyncingChapterId(pkg.chapterId);
+      setImportError(null);
+      setImportCompletedSummary(null);
+      try {
+        setImportPhase('requesting_permission');
+        setImportStatusMessage(`Authorizing Google Sheets sync for "${pkg.chapterName}"...`);
+        const accessToken = await onEnsureGoogleDriveToken(false);
+        const mimeType = pkg.sourceSpreadsheetId ? GOOGLE_SHEETS_MIME : XLSX_MIME;
+        await loadGoogleDriveFileIntoUnifiedPipeline(
+          spreadsheetId,
+          mimeType,
+          pkg.sourceFilename || pkg.chapterName,
+          accessToken
+        );
+      } catch (err) {
+        setImportError(
+          normalizeImportError(
+            err,
+            `Failed to sync "${pkg.chapterName}" from linked Google Sheet.`
+          )
+        );
+        setImportPhase('failed');
+        setImportStatusMessage('');
+      } finally {
+        setSyncingChapterId(null);
+      }
+    };
+
+    lastRetryActionRef.current = runChapterSync;
+    await runChapterSync();
+  };
+
+  // In-place "Re-fetch Live Sheet" directly inside the open preview panel without closing it
+  const handleRefetchCurrentSession = async () => {
+    if (!v120Session || v120Session.workbook.source.type !== 'google-drive') return;
+    if (!onEnsureGoogleDriveToken) return;
+
+    const src = v120Session.workbook.source;
+    const targetId = src.spreadsheetId || src.fileId;
+    if (!targetId) return;
+
+    const mimeType =
+      src.mimeType || (src.spreadsheetId ? GOOGLE_SHEETS_MIME : XLSX_MIME);
+
+    setIsRefetchingSession(true);
+    setImportError(null);
+    try {
+      let token = await onEnsureGoogleDriveToken(false);
+      let normalized: NormalizedWorkbook;
+      try {
+        normalized = await parseGoogleDriveWorkbook(targetId, mimeType, token, {
+          fileName: src.fileName,
+        });
+      } catch (err) {
+        if (err instanceof ImportPipelineError && err.category === 'TOKEN_EXPIRED') {
+          invalidateAccessToken();
+          token = await onEnsureGoogleDriveToken(true);
+          normalized = await parseGoogleDriveWorkbook(targetId, mimeType, token, {
+            fileName: src.fileName,
+          });
+        } else {
+          throw err;
+        }
+      }
+
+      const parsed = await parseAndValidateNormalizedV120Workbook(normalized);
+      const diff = diffAndProjectV120Workbook(parsed, formulas, relationalPackages);
+
+      const prevFormulaIds = new Set(
+        v120Session.parsed.dataset.Formulas.map((f) => f.formula_id).filter(Boolean)
+      );
+      const hadAllSelected =
+        prevFormulaIds.size > 0 && selectedFormulaIds.size >= prevFormulaIds.size;
+
+      const nextIds = new Set<string>();
+      for (const f of parsed.dataset.Formulas) {
+        if (!f.formula_id) continue;
+        if (hadAllSelected || selectedFormulaIds.has(f.formula_id) || !prevFormulaIds.has(f.formula_id)) {
+          nextIds.add(f.formula_id);
+        }
+      }
+
+      setV120Session({ workbook: normalized, parsed, diff });
+      setSelectedFormulaIds(nextIds);
+      setImportPhase('selecting_formulas');
+    } catch (err) {
+      setImportError(
+        normalizeImportError(err, `Failed to re-fetch live Sheet "${src.fileName}".`)
+      );
+      setImportPhase('failed');
+    } finally {
+      setIsRefetchingSession(false);
+    }
+  };
+
   // Shared v1.2.0 Confirmation Commit Handler (identical for Local & Google Drive / Sheets)
   const handleConfirmUnifiedV120Import = async (resolution: V120SelectionResolution) => {
     if (!v120Session || !onCommitV120RelationalImport) return;
@@ -478,6 +596,7 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
           addedCount: result.addedCount,
           updatedCount: result.updatedCount,
           unchangedCount: result.unchangedCount,
+          deactivatedCount: result.deactivatedCount,
           prunedRelationshipCount:
             result.excludedFormulaRelationshipCount + result.excludedConceptRelationshipCount,
         });
@@ -769,6 +888,115 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
           </div>
         </div>
 
+        {/* Linked Google Sheets Chapters (On-Demand Sync Panel) */}
+        {relationalPackages.length > 0 && (
+          <div
+            id="linkedGoogleSheetsChaptersPanel"
+            className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-black text-slate-800">
+                  🔗 Linked Google Sheets Chapters (v1.2.0)
+                </span>
+                <span className="text-[10px] font-extrabold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                  {relationalPackages.length} chapter{relationalPackages.length === 1 ? '' : 's'}
+                </span>
+              </div>
+              <span className="text-[10px] font-semibold text-slate-500">
+                On-demand sync opens the live QA diff preview before publishing • FSRS progress is never overwritten
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              {relationalPackages.map((pkg) => {
+                const isThisSyncing = syncingChapterId === pkg.chapterId;
+                const hasLinkedSheet = Boolean(pkg.sourceSpreadsheetId || pkg.sourceFileId);
+                const syncTimestamp = pkg.lastSyncedAtMs || pkg.updatedAtMs;
+                const formattedSyncTime = syncTimestamp
+                  ? new Date(syncTimestamp).toLocaleString(undefined, {
+                      month: 'short',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })
+                  : 'Never';
+
+                return (
+                  <div
+                    key={pkg.chapterId}
+                    className="p-2.5 rounded-xl bg-white border border-slate-200 flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-black text-slate-900 truncate">
+                          {pkg.chapterName}
+                        </span>
+                        <span className="font-mono text-[10px] font-bold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">
+                          v{pkg.contentVersion}
+                        </span>
+                        <span
+                          className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded border ${
+                            hasLinkedSheet
+                              ? 'bg-sky-50 text-sky-700 border-sky-200'
+                              : 'bg-slate-100 text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          {pkg.sourceSpreadsheetId ? 'Google Sheet' : pkg.sourceFileId ? 'Drive File' : 'Local / Unlinked'}
+                        </span>
+                      </div>
+                      <div className="text-[10px] font-semibold text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span className="font-mono text-slate-600">{pkg.chapterId}</span>
+                        <span>• {pkg.publishedFormulaIds.length} formulas</span>
+                        <span>• Last synced: {formattedSyncTime}</span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {pkg.sourceSheetUrl && (
+                        <a
+                          href={pkg.sourceSheetUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[11px] border border-slate-200 transition-colors"
+                        >
+                          ↗ Open Sheet
+                        </a>
+                      )}
+                      {hasLinkedSheet ? (
+                        <button
+                          type="button"
+                          disabled={isImportPipelineBusy || isThisSyncing}
+                          onClick={() => void handleSyncChapterFromGoogleSheet(pkg)}
+                          className="btn-3d btn-blue text-[11px] py-1 px-2.5 disabled:opacity-60 flex items-center gap-1.5"
+                        >
+                          {isThisSyncing ? (
+                            <>
+                              <span className="inline-block w-3 h-3 rounded-full border-2 border-white border-t-transparent animate-spin" />
+                              Syncing...
+                            </>
+                          ) : (
+                            '↻ Sync from Sheet'
+                          )}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isImportPipelineBusy}
+                          onClick={() => void handleStartGoogleDriveImport()}
+                          className="btn-3d btn-outline text-[11px] py-1 px-2.5 disabled:opacity-60"
+                        >
+                          🔗 Link Sheet
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Active Import Pipeline Progress Banner */}
         {isImportPipelineBusy && (
           <div
@@ -860,6 +1088,9 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
               <div className="text-[11px] font-semibold text-emerald-800">
                 Imported {importCompletedSummary.importedCount} formula(s): +{importCompletedSummary.addedCount} new,{' '}
                 {importCompletedSummary.updatedCount} updated, {importCompletedSummary.unchangedCount} unchanged
+                {importCompletedSummary.deactivatedCount > 0
+                  ? `, ${importCompletedSummary.deactivatedCount} deactivated (FSRS preserved)`
+                  : ''}
                 {importCompletedSummary.prunedRelationshipCount > 0
                   ? ` • ${importCompletedSummary.prunedRelationshipCount} optional cross-reference(s) cleanly pruned`
                   : ''}
@@ -892,6 +1123,13 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
             onChangeSelectedFormulaIds={setSelectedFormulaIds}
             isImporting={isCommittingImport}
             importProgressText={importStatusMessage}
+            isRefetchingSource={isRefetchingSession}
+            onRefetchSource={
+              v120Session.workbook.source.type === 'google-drive' &&
+              Boolean(v120Session.workbook.source.spreadsheetId || v120Session.workbook.source.fileId)
+                ? handleRefetchCurrentSession
+                : undefined
+            }
             onConfirmImport={handleConfirmUnifiedV120Import}
             onCancel={() => {
               setV120Session(null);
@@ -1544,7 +1782,10 @@ export const HandbookStudioView: React.FC<HandbookStudioViewProps> = ({
                     <div className="text-xs font-bold text-slate-400">
                       Ch. {f.chapterNum}: {f.chapter} • {f.topic}
                     </div>
-                    <h4 className="font-black text-sm text-slate-800">{f.name}</h4>
+                    <h4
+                      className="font-black text-sm text-slate-800"
+                      dangerouslySetInnerHTML={{ __html: formatTextWithMath(f.name) }}
+                    />
                   </div>
 
                   <div

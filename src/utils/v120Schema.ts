@@ -901,5 +901,10 @@ export interface RelationalChapterPackage {
   publishedFormulaIds: string[];
   updatedByUid?: string;
   updatedAtMs: number;
+  sourceType?: 'local' | 'google-drive';
+  sourceSpreadsheetId?: string | null;
+  sourceFileId?: string | null;
+  sourceSheetUrl?: string | null;
+  lastSyncedAtMs?: number | null;
   dataset: V120WorkbookDataset;
 }

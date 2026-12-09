@@ -753,3 +753,212 @@ describe('Relational Dependency Resolution & Formula Selection Engine', () => {
     assert.deepEqual(Array.from(selected), snapshotBefore);
   });
 });
+
+// =========================================================================
+// 4. GOOGLE SHEETS SYNC, DEEP HASHING, DEACTIVATION & QA PREVIEW TESTS
+// =========================================================================
+describe('Google Sheets Sync, Deep Idempotency Hash, Deactivation & QA Preview', () => {
+  it('editing only FormulaConstraints.machine_expression or Variables.units produces a new idempotencyKey without changing row counts', async () => {
+    const { buffer } = await buildProductionReadyXlsxClone();
+    const normalized = await parseLocalWorkbook(buffer, 'DeepHash_Test.xlsx', XLSX_MIME);
+    const parsedOriginal = await parseAndValidateNormalizedV120Workbook(normalized);
+    const diffOriginal = diffAndProjectV120Workbook(parsedOriginal, [], []);
+
+    // Deep-clone and edit ONLY FormulaConstraints[0].machine_expression (same row counts!)
+    const parsedConstraintEdit = structuredClone(parsedOriginal);
+    assert.ok(
+      parsedConstraintEdit.dataset.FormulaConstraints.length > 0,
+      'Expected at least one FormulaConstraint row in fixture'
+    );
+    const originalExpr = parsedConstraintEdit.dataset.FormulaConstraints[0].machine_expression;
+    parsedConstraintEdit.dataset.FormulaConstraints[0].machine_expression =
+      originalExpr === 'a != 0' ? 'a > 0' : 'a != 0';
+    const diffConstraintEdit = diffAndProjectV120Workbook(parsedConstraintEdit, [], []);
+
+    assert.notEqual(
+      diffConstraintEdit.idempotencyKey,
+      diffOriginal.idempotencyKey,
+      'Editing FormulaConstraints.machine_expression must invalidate idempotencyKey even when row counts stay identical'
+    );
+
+    // Deep-clone and edit ONLY Variables[0].units (same row counts!)
+    const parsedVarEdit = structuredClone(parsedOriginal);
+    assert.ok(
+      parsedVarEdit.dataset.Variables.length > 0,
+      'Expected at least one Variable row in fixture'
+    );
+    parsedVarEdit.dataset.Variables[0].units =
+      parsedVarEdit.dataset.Variables[0].units === 'radian' ? 'degree' : 'radian';
+    const diffVarEdit = diffAndProjectV120Workbook(parsedVarEdit, [], []);
+
+    assert.notEqual(
+      diffVarEdit.idempotencyKey,
+      diffOriginal.idempotencyKey,
+      'Editing Variables.units must invalidate idempotencyKey even when row counts stay identical'
+    );
+    assert.notEqual(diffVarEdit.idempotencyKey, diffConstraintEdit.idempotencyKey);
+  });
+
+  it('re-importing preserves FSRS mastery on updated and softly deactivated formulas instead of deleting removed formulas', async () => {
+    const { buffer, wb } = await buildProductionReadyXlsxClone();
+    const { metadata, batchValues } = workbookToGoogleSheetsApiPayloads(
+      wb,
+      'gsheet_sync_deact_1',
+      'Sync_Chapter.xlsx'
+    );
+
+    const sheetsNormalized = await parseGoogleDriveWorkbook(
+      'gsheet_sync_deact_1',
+      GOOGLE_SHEETS_MIME,
+      'ya29.sync-token',
+      {
+        fileName: 'Sync_Chapter.xlsx',
+        fetchImpl: makeMockSheetsFetch(metadata, batchValues),
+      }
+    );
+
+    const parsed = await parseAndValidateNormalizedV120Workbook(sheetsNormalized);
+    const chapterId = parsed.dataset.Manifest[0].chapter_id;
+    const firstId = parsed.dataset.Formulas[0].formula_id;
+
+    // Seed an existing updated formula AND a removed chapter formula, both with real FSRS mastery
+    const existingUpdatedWithFsrs: FormulaRecord = {
+      id: firstId,
+      subject: 'Mathematics',
+      unitGroup: 'Algebra',
+      chapterNum: 1,
+      chapter: parsed.dataset.Manifest[0].chapter_name,
+      topic: 'Old Topic Name',
+      family: 'Quadratic Formula',
+      name: 'Old Formula Title Before Sync',
+      latex: 'x = 0',
+      lhs: 'x',
+      rhs: '0',
+      variables: 'x',
+      conditions: 'Old condition',
+      isShortcut: false,
+      sourceFile: 'Sync_Chapter.xlsx',
+      bookPage: 1,
+      pdfPage: 1,
+      verificationStatus: 'verified',
+      confidence: 1,
+      chapterId,
+      relationalPackageId: chapterId,
+      isActive: true,
+      mastery: {
+        ...createDefaultMasteryRecord(firstId),
+        attempts: 22,
+        correctCount: 19,
+        incorrectCount: 3,
+        masteryEstimate: 91,
+        fsrsStability: 24.75,
+        fsrsDifficulty: 2.8,
+        nextReviewDate: 1950000000000,
+      },
+    };
+
+    const existingRemovedWithFsrs: FormulaRecord = {
+      id: 'FRM_REMOVED_FROM_SHEET_999',
+      subject: 'Mathematics',
+      unitGroup: 'Algebra',
+      chapterNum: 1,
+      chapter: parsed.dataset.Manifest[0].chapter_name,
+      topic: 'Legacy Topic',
+      name: 'Removed Chapter Formula',
+      latex: 'y = mx + c',
+      lhs: 'y',
+      rhs: 'mx + c',
+      conditions: 'Always valid',
+      isShortcut: false,
+      sourceFile: 'Sync_Chapter.xlsx',
+      bookPage: 6969,
+      pdfPage: 6969,
+      verificationStatus: 'verified',
+      confidence: 1,
+      chapterId,
+      relationalPackageId: chapterId,
+      isActive: true,
+      mastery: {
+        ...createDefaultMasteryRecord('FRM_REMOVED_FROM_SHEET_999'),
+        attempts: 9,
+        correctCount: 7,
+        incorrectCount: 2,
+        masteryEstimate: 78,
+        fsrsStability: 11.2,
+        fsrsDifficulty: 4.4,
+        nextReviewDate: 1925000000000,
+      },
+    };
+
+    const allIncomingIds = parsed.dataset.Formulas.map((f) => f.formula_id);
+    const FIXED_SYNC_NOW = 1765000000000;
+
+    const result = await importNormalizedWorkbook(
+      sheetsNormalized,
+      allIncomingIds,
+      [existingUpdatedWithFsrs, existingRemovedWithFsrs],
+      [],
+      { nowMs: FIXED_SYNC_NOW, updatedByUid: 'admin@test.com' }
+    );
+
+    // 1. Removed formula must NOT be deleted; it must be softly deactivated with isActive: false
+    const deactivatedRecord = result.commitPlan.nextFormulas.find(
+      (f) => f.id === 'FRM_REMOVED_FROM_SHEET_999'
+    );
+    assert.ok(deactivatedRecord, 'Removed formula must remain in nextFormulas (never deleted)');
+    assert.equal(deactivatedRecord.isActive, false);
+    assert.equal(result.deactivatedCount, 1);
+    assert.deepEqual(result.removedFormulaIds, ['FRM_REMOVED_FROM_SHEET_999']);
+    assert.ok(
+      result.commitPlan.formulasToWriteCloud.some(
+        (f) => f.id === 'FRM_REMOVED_FROM_SHEET_999' && f.isActive === false
+      ),
+      'Deactivated formula must be included in formulasToWriteCloud for Firestore upsert'
+    );
+
+    // 2. FSRS mastery must be strictly preserved on BOTH updated AND deactivated formulas
+    assert.deepEqual(deactivatedRecord.mastery, existingRemovedWithFsrs.mastery);
+    const updatedRecord = result.commitPlan.nextFormulas.find((f) => f.id === firstId);
+    assert.ok(updatedRecord);
+    assert.equal(updatedRecord.isActive, true);
+    assert.deepEqual(updatedRecord.mastery, existingUpdatedWithFsrs.mastery);
+
+    // 3. Google Sheets source metadata must propagate onto commitPlan.chapterPackage
+    assert.equal(result.commitPlan.chapterPackage.sourceType, 'google-drive');
+    assert.equal(result.commitPlan.chapterPackage.sourceSpreadsheetId, 'gsheet_sync_deact_1');
+    assert.equal(result.commitPlan.chapterPackage.sourceFileId, 'gsheet_sync_deact_1');
+    assert.equal(
+      result.commitPlan.chapterPackage.sourceSheetUrl,
+      'https://docs.google.com/spreadsheets/d/gsheet_sync_deact_1/edit'
+    );
+    assert.equal(result.commitPlan.chapterPackage.lastSyncedAtMs, FIXED_SYNC_NOW);
+
+    // 4. Preview model populates previousRecord, childPreview, and recognizes sentinel 6969 supplementary
+    const diffWithOld = diffAndProjectV120Workbook(
+      parsed,
+      [existingUpdatedWithFsrs, existingRemovedWithFsrs],
+      []
+    );
+    assert.deepEqual(diffWithOld.removedFormulaIds, ['FRM_REMOVED_FROM_SHEET_999']);
+    const parsedWith6969 = structuredClone(parsed);
+    parsedWith6969.dataset.Formulas[0].source_page_start = 6969;
+    const preview = buildSelectableFormulaList(parsedWith6969, diffWithOld);
+    const firstPreviewItem = preview.items.find((i) => i.formulaId === firstId);
+    assert.ok(firstPreviewItem);
+    assert.equal(firstPreviewItem.isSupplementary, true);
+    assert.equal(firstPreviewItem.previousRecord?.name, 'Old Formula Title Before Sync');
+    assert.equal(
+      firstPreviewItem.childPreview.variables.length,
+      firstPreviewItem.variableCount
+    );
+    assert.equal(
+      firstPreviewItem.childPreview.constraints.length,
+      firstPreviewItem.constraintCount
+    );
+    assert.equal(
+      firstPreviewItem.childPreview.components.length,
+      firstPreviewItem.componentCount
+    );
+  });
+});
+

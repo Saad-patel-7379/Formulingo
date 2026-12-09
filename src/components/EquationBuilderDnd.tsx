@@ -1,7 +1,12 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { DragDropProvider, useDraggable, useDroppable } from '@dnd-kit/react';
 import { AnimatePresence, LayoutGroup, motion } from 'motion/react';
-import { formatTileForDisplay, isOperatorTile } from '../utils/formulaTileSegmenter';
+import {
+  formatTileForDisplay,
+  generateContextualTileDistractors,
+  isOperatorTile,
+  shuffleTileBankDeterministic,
+} from '../utils/formulaTileSegmenter';
 import { renderMath } from '../utils/mathRenderer';
 import {
   appendTileFromBank,
@@ -22,6 +27,7 @@ interface EquationBuilderDndProps {
   currentAnswer: string;
   interactionMode?: 'tiler';
   disabled?: boolean;
+  feedbackStatus?: 'idle' | 'correct' | 'incorrect';
   onUpdateAnswer: (newAnswer: string) => void;
   onSubmitOrAdvance?: () => void;
 }
@@ -215,10 +221,21 @@ export const EquationBuilderDnd: React.FC<EquationBuilderDndProps> = ({
   tokens,
   currentAnswer,
   disabled = false,
+  feedbackStatus = 'idle',
   onUpdateAnswer,
 }) => {
+  // Defensive multi-tile guarantee even for legacy saved tests with 1-token banks
+  const safeTokens = useMemo(() => {
+    const cleaned = (tokens || []).map((t) => String(t ?? '').trim()).filter(Boolean);
+    if (cleaned.length === 1) {
+      const extra = generateContextualTileDistractors(cleaned, 3);
+      return shuffleTileBankDeterministic([...cleaned, ...extra], cleaned[0]);
+    }
+    return cleaned;
+  }, [tokens]);
+
   const [builderState, setBuilderState] = useState<EquationBuilderState>(() =>
-    createEquationBuilderState(tokens, currentAnswer)
+    createEquationBuilderState(safeTokens, currentAnswer)
   );
   const builderStateRef = useRef<EquationBuilderState>(builderState);
   builderStateRef.current = builderState;
@@ -229,10 +246,10 @@ export const EquationBuilderDnd: React.FC<EquationBuilderDndProps> = ({
   // Reset when exercise token bank changes
   useEffect(() => {
     lastTapTimeByBankIdxRef.current = {};
-    const fresh = createEquationBuilderState(tokens, currentAnswer);
+    const fresh = createEquationBuilderState(safeTokens, currentAnswer);
     builderStateRef.current = fresh;
     setBuilderState(fresh);
-  }, [tokens]);
+  }, [safeTokens]);
 
   // Keep builder tiles in sync when external answer is cleared or hint-filled
   useEffect(() => {
@@ -318,12 +335,17 @@ export const EquationBuilderDnd: React.FC<EquationBuilderDndProps> = ({
             ref={equationDropZoneRef as React.Ref<HTMLDivElement>}
             id="exEquationDropZone"
             data-testid="equation-drop-zone"
-            className={`min-h-[68px] sm:min-h-[78px] p-3 sm:p-3.5 rounded-xl border-2 border-dashed transition-all flex flex-wrap items-center gap-2 ${
-              isOverEquationZone
-                ? 'border-emerald-500 bg-emerald-50/70 ring-2 ring-emerald-300'
+            data-feedback-status={feedbackStatus}
+            className={`min-h-[68px] sm:min-h-[78px] p-3 sm:p-3.5 rounded-xl border-2 transition-all flex flex-wrap items-center gap-2 ${
+              feedbackStatus === 'correct'
+                ? 'border-emerald-500 bg-emerald-50/70'
+                : feedbackStatus === 'incorrect'
+                ? 'border-rose-500 bg-rose-50/70'
+                : isOverEquationZone
+                ? 'border-dashed border-emerald-500 bg-emerald-50/70 ring-2 ring-emerald-300'
                 : builderState.placedTiles.length > 0
-                ? 'border-sky-300 bg-slate-50/80'
-                : 'border-slate-300 bg-slate-50/60'
+                ? 'border-dashed border-sky-300 bg-slate-50/80'
+                : 'border-dashed border-slate-300 bg-slate-50/60'
             }`}
           >
             <LayoutGroup>

@@ -3,7 +3,11 @@ import { motion, AnimatePresence } from 'motion/react';
 import { FractionalQuestionSpec } from '../types/formula';
 import { renderMath } from '../utils/mathRenderer';
 import { composeFractionalRhsLatex } from '../utils/fractionalExerciseEngine';
-import { joinTilesToLatex } from '../utils/formulaTileSegmenter';
+import {
+  generateContextualTileDistractors,
+  joinTilesToLatex,
+  shuffleTileBankDeterministic,
+} from '../utils/formulaTileSegmenter';
 
 function renderLatexToHtml(latex: string): string {
   return renderMath(latex, false);
@@ -25,6 +29,7 @@ interface FractionalMathInputProps {
   numeratorValue: string;
   denominatorValue: string;
   isSubmitted: boolean;
+  feedbackStatus?: 'idle' | 'correct' | 'incorrect';
   onChangeValues: (nextNumerator: string, nextDenominator: string, composedRhs: string) => void;
   onSubmitAnswer: () => void;
 }
@@ -78,6 +83,7 @@ export const FractionalMathInput: React.FC<FractionalMathInputProps> = ({
   numeratorValue,
   denominatorValue,
   isSubmitted,
+  feedbackStatus = 'idle',
   onChangeValues,
 }) => {
   const isNumeratorEditable = spec.format === 'fill_numerator' || spec.format === 'fill_both';
@@ -87,15 +93,33 @@ export const FractionalMathInput: React.FC<FractionalMathInputProps> = ({
     isNumeratorEditable ? 'numerator' : 'denominator'
   );
 
-  const activeBankTokens = useMemo(
-    () =>
+  const activeBankTokens = useMemo(() => {
+    const rawTokens =
       spec.format === 'fill_numerator' && spec.numeratorTokens?.length
         ? spec.numeratorTokens
         : spec.format === 'fill_denominator' && spec.denominatorTokens?.length
         ? spec.denominatorTokens
-        : spec.combinedTokens,
-    [spec.format, spec.numeratorTokens, spec.denominatorTokens, spec.combinedTokens]
-  );
+        : spec.combinedTokens;
+    const cleaned = (rawTokens || []).map((t) => String(t ?? '').trim()).filter(Boolean);
+    if (cleaned.length === 1) {
+      const sibling =
+        spec.format === 'fill_numerator'
+          ? [spec.denominatorLatex]
+          : spec.format === 'fill_denominator'
+          ? [spec.numeratorLatex]
+          : [];
+      const extra = generateContextualTileDistractors(cleaned, 3, sibling);
+      return shuffleTileBankDeterministic([...cleaned, ...extra], `${spec.format}:${cleaned[0]}`);
+    }
+    return cleaned;
+  }, [
+    spec.format,
+    spec.numeratorTokens,
+    spec.denominatorTokens,
+    spec.combinedTokens,
+    spec.numeratorLatex,
+    spec.denominatorLatex,
+  ]);
 
   // Placed tiles state for 'tiler' mode (shares consumed bank indices across numerator & denominator)
   const [numeratorTiles, setNumeratorTiles] = useState<PlacedFractionTile[]>([]);
@@ -289,8 +313,13 @@ export const FractionalMathInput: React.FC<FractionalMathInputProps> = ({
             if (!isSubmitted) setActiveSlot(slot);
           }
         }}
+        data-feedback-status={feedbackStatus}
         className={`min-w-[152px] sm:min-w-[196px] min-h-[48px] sm:min-h-[54px] px-3 py-2 rounded-xl border-2 transition-all flex flex-wrap items-center justify-center gap-2 cursor-pointer select-none ${
-          isFocused
+          feedbackStatus === 'correct'
+            ? 'border-emerald-500 bg-emerald-50/80'
+            : feedbackStatus === 'incorrect'
+            ? 'border-rose-500 bg-rose-50/80'
+            : isFocused
             ? 'border-[#1CB0F6] bg-[#EFF8FF] shadow-[0_0_0_3px_rgba(28,176,246,0.16)]'
             : 'border-dashed border-[#CBD5E1] bg-[#F8FAFC] hover:border-[#94A3B8]'
         }`}

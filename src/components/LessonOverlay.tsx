@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import type { ActiveLessonSession, StreakCelebrationData } from '../types/formula';
 import { formatTextWithMath, renderMath } from '../utils/mathRenderer';
+import { resolveLessonFeedbackState } from '../utils/equationBuilderState';
 import { resolveExclusiveInteractionMode } from '../utils/fractionalExerciseEngine';
 import { ExerciseLaunchReveal } from './CurtainTransition';
 import { EquationBuilderDnd } from './EquationBuilderDnd';
@@ -153,10 +154,12 @@ export const LessonOverlay: React.FC<LessonOverlayProps> = ({
         });
 
   const lastDelta = lesson.deltas[currentItem.rec.id];
-  const wasCorrect =
-    lesson.answeredCurrent &&
-    lastDelta &&
-    lastDelta.newMastery >= lastDelta.oldMastery;
+  const { wasCorrect } = resolveLessonFeedbackState(lesson);
+  const feedbackStatus: 'idle' | 'correct' | 'incorrect' = !lesson.answeredCurrent
+    ? 'idle'
+    : wasCorrect
+    ? 'correct'
+    : 'incorrect';
 
   const hasMathExpression =
     !currentItem.fractionalSpec &&
@@ -233,10 +236,9 @@ export const LessonOverlay: React.FC<LessonOverlayProps> = ({
           <div className="space-y-2 text-center sm:text-left">
             <h2
               id="exPromptTitle"
-              className="text-xl sm:text-2xl font-black text-slate-900 leading-snug tracking-tight"
-            >
-              {headlineText}
-            </h2>
+              className="formula-selectable text-xl sm:text-2xl font-black text-slate-900 leading-snug tracking-tight"
+              dangerouslySetInnerHTML={{ __html: formatTextWithMath(headlineText) }}
+            />
 
             {showConditions && (
               <div
@@ -355,6 +357,7 @@ export const LessonOverlay: React.FC<LessonOverlayProps> = ({
                 numeratorValue={lesson.numeratorAnswer || ''}
                 denominatorValue={lesson.denominatorAnswer || ''}
                 isSubmitted={lesson.answeredCurrent}
+                feedbackStatus={feedbackStatus}
                 onChangeValues={(numVal, denVal, composedRhs) => {
                   if (onUpdateFractionInputs) {
                     onUpdateFractionInputs(numVal, denVal, composedRhs);
@@ -372,6 +375,7 @@ export const LessonOverlay: React.FC<LessonOverlayProps> = ({
                 tokens={currentItem.tokens || []}
                 currentAnswer={lesson.lastUserAnswer}
                 disabled={lesson.answeredCurrent}
+                feedbackStatus={feedbackStatus}
                 interactionMode="tiler"
                 onUpdateAnswer={onUpdateTypedInput}
                 onSubmitOrAdvance={() => {
@@ -412,6 +416,7 @@ export const LessonOverlay: React.FC<LessonOverlayProps> = ({
         <AnimatePresence>
           <motion.div
             id="lessonFeedbackBanner"
+            data-feedback-status={wasCorrect ? 'correct' : 'incorrect'}
             initial={{ y: 32, opacity: 0 }}
             animate={{ y: 0, opacity: 1 }}
             exit={{ y: 32, opacity: 0 }}
@@ -438,7 +443,7 @@ export const LessonOverlay: React.FC<LessonOverlayProps> = ({
                     }`}
                   >
                     {wasCorrect
-                      ? `+15 XP • Next review: ${lastDelta?.stability || 1}d`
+                      ? `+${lesson.lastXpEarned || 15} XP • Next review: ${lastDelta?.stability || 1}d`
                       : 'Queued for retry'}
                   </span>
                 </div>

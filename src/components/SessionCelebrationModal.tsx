@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { StreakCelebrationData } from '../types/formula';
 import { computeSessionCelebrationProfile } from '../utils/celebrationEngine';
+import { formatTextWithMath } from '../utils/mathRenderer';
 
 export interface SessionCompletionModalPayload {
   xpEarned: number;
@@ -484,9 +485,10 @@ export const SessionCelebrationModal: React.FC<SessionCelebrationModalProps> = (
                       className="p-2.5 bg-[#F8FAFC] rounded-xl border border-[#E2E8F0]"
                     >
                       <div className="flex items-center justify-between text-xs mb-1.5">
-                        <span className="font-bold text-[#0F172A] truncate max-w-[210px]">
-                          {d.name}
-                        </span>
+                        <span
+                          className="font-bold text-[#0F172A] truncate max-w-[210px]"
+                          dangerouslySetInnerHTML={{ __html: formatTextWithMath(d.name) }}
+                        />
                         <span
                           className={`font-mono font-extrabold shrink-0 ${
                             isGain ? 'text-[#16A34A]' : 'text-[#EA580C]'
